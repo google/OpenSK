@@ -47,11 +47,11 @@ use self::command::{
 use self::config_command::process_config;
 use self::credential_management::process_credential_management;
 use self::data_formats::{
-    AuthenticatorTransport, CredentialProtectionPolicy, EnterpriseAttestationMode,
-    GetAssertionExtensions, PackedAttestationStatement, PinUvAuthProtocol,
-    PublicKeyCredentialDescriptor, PublicKeyCredentialParameter, PublicKeyCredentialSource,
-    PublicKeyCredentialType, PublicKeyCredentialUserEntity, SignatureAlgorithm, extract_array,
-    extract_text_string,
+    AttestationStatement, AuthenticatorTransport, CredentialProtectionPolicy,
+    EnterpriseAttestationMode, GetAssertionExtensions, PackedAttestationStatement,
+    PinUvAuthProtocol, PublicKeyCredentialDescriptor, PublicKeyCredentialParameter,
+    PublicKeyCredentialSource, PublicKeyCredentialType, PublicKeyCredentialUserEntity,
+    SignatureAlgorithm, extract_array, extract_text_string,
 };
 #[cfg(feature = "fingerprint")]
 use self::fingerprint::{EnrollmentStatus, perform_built_in_uv, process_bio_enrollment};
@@ -951,6 +951,7 @@ impl<E: Env> CtapState<E> {
             pin_uv_auth_param,
             pin_uv_auth_protocol,
             enterprise_attestation,
+            attestation_formats_preference,
         } = make_credential_params;
 
         self.pin_uv_auth_precheck(env, &pin_uv_auth_param, pin_uv_auth_protocol, channel)?;
@@ -1173,6 +1174,20 @@ impl<E: Env> CtapState<E> {
             cbor_write(extensions_output, &mut auth_data)?;
         }
 
+        if matches!(
+            attestation_formats_preference.as_deref(),
+            Some([fmt]) if fmt == "none"
+        ) {
+            return Ok(ResponseData::AuthenticatorMakeCredential(
+                AuthenticatorMakeCredentialResponse {
+                    auth_data,
+                    att_stmt: AttestationStatement::None,
+                    ep_att: None,
+                    large_blob_key,
+                },
+            ));
+        }
+
         let mut signature_data = auth_data.clone();
         signature_data.extend(client_data_hash);
 
@@ -1215,9 +1230,8 @@ impl<E: Env> CtapState<E> {
         let ep_att = if ep_att { Some(true) } else { None };
         Ok(ResponseData::AuthenticatorMakeCredential(
             AuthenticatorMakeCredentialResponse {
-                fmt: String::from("packed"),
                 auth_data,
-                att_stmt: attestation_statement,
+                att_stmt: AttestationStatement::Packed(attestation_statement),
                 ep_att,
                 large_blob_key,
             },
@@ -1600,6 +1614,7 @@ impl<E: Env> CtapState<E> {
                 remaining_discoverable_credentials: Some(credential_store::remaining_credentials(
                     env,
                 )? as u64),
+                attestation_formats: Some(vec![String::from("packed")]),
                 #[cfg(feature = "fingerprint")]
                 uv_count_since_last_pin_entry: Some(
                     env.persist().uv_count_since_last_pin_entry()? as u64
@@ -1712,14 +1727,12 @@ mod test {
         match make_credential_response.as_ref().unwrap() {
             ResponseData::AuthenticatorMakeCredential(make_credential_response) => {
                 let AuthenticatorMakeCredentialResponse {
-                    fmt,
                     auth_data,
                     att_stmt,
                     ep_att,
                     large_blob_key,
                 } = make_credential_response;
                 // The expected response is split to only assert the non-random parts.
-                assert_eq!(fmt, "packed");
                 let mut expected_auth_data = vec![
                     0xA3, 0x79, 0xA6, 0xF6, 0xEE, 0xAF, 0xB9, 0xA5, 0x5E, 0x37, 0x8C, 0x11, 0x80,
                     0x34, 0xE2, 0x75, 0x1E, 0x68, 0x2F, 0xAB, 0x9F, 0x2D, 0x30, 0xAB, 0x13, 0xD2,
@@ -1737,7 +1750,12 @@ mod test {
                     expected_extension_cbor
                 );
                 assert!(ep_att.is_none());
-                assert_eq!(att_stmt.alg, SignatureAlgorithm::Es256 as i64);
+                match att_stmt {
+                    AttestationStatement::Packed(stmt) => {
+                        assert_eq!(stmt.alg, SignatureAlgorithm::Es256 as i64);
+                    }
+                    AttestationStatement::None => panic!("Expected packed attestation"),
+                }
                 assert_eq!(large_blob_key, &None);
             }
             _ => panic!("Invalid response type"),
@@ -1803,6 +1821,7 @@ mod test {
             0x11 => uv_attempts,
             0x12 => cfg!(feature = "fingerprint").then_some(0x02),
             0x14 => credential_store::remaining_credentials(&mut env).unwrap() as u64,
+            0x16 => cbor_array!["packed"],
             0x17 => cfg!(feature = "fingerprint").then_some(0),
         };
 
@@ -1872,6 +1891,7 @@ mod test {
             pin_uv_auth_param: None,
             pin_uv_auth_protocol: None,
             enterprise_attestation: None,
+            attestation_formats_preference: None,
         }
     }
 
@@ -1974,12 +1994,15 @@ mod test {
             assert_eq!((x.len(), y.len()), (48, 48));
             let public_key =
                 VerifyingKey::from_sec1_bytes(&[&[4], &x[..], &y[..]].concat()).unwrap();
-            assert_eq!(reg.att_stmt.alg, -35);
-            assert!(reg.att_stmt.x5c.is_none());
+            let AttestationStatement::Packed(att_stmt) = reg.att_stmt else {
+                panic!("expected packed attestation");
+            };
+            assert_eq!(att_stmt.alg, -35);
+            assert!(att_stmt.x5c.is_none());
             public_key
                 .verify(
                     &[reg.auth_data.as_slice(), &registration_hash].concat(),
-                    &Signature::from_der(&reg.att_stmt.sig).unwrap(),
+                    &Signature::from_der(&att_stmt.sig).unwrap(),
                 )
                 .unwrap();
 
@@ -2032,14 +2055,17 @@ mod test {
         else {
             panic!("expected registration")
         };
-        assert_eq!(reg.att_stmt.alg, -7);
-        assert_eq!(reg.att_stmt.x5c, Some(vec![vec![0x99; 20]]));
+        let AttestationStatement::Packed(att_stmt) = reg.att_stmt else {
+            panic!("expected packed attestation");
+        };
+        assert_eq!(att_stmt.alg, -7);
+        assert_eq!(att_stmt.x5c, Some(vec![vec![0x99; 20]]));
         let attestation_key = SigningKey::from_slice(&[0x41; 32]).unwrap();
         attestation_key
             .verifying_key()
             .verify(
                 &[reg.auth_data.as_slice(), &client_hash].concat(),
-                &Signature::from_der(&reg.att_stmt.sig).unwrap(),
+                &Signature::from_der(&att_stmt.sig).unwrap(),
             )
             .unwrap();
     }
@@ -2960,6 +2986,56 @@ mod test {
             make_credential_response,
             Err(Ctap2StatusCode::CTAP2_ERR_INVALID_OPTION)
         );
+    }
+
+    #[test]
+    #[cfg(feature = "config_command")]
+    fn test_make_credential_attestation_formats_preference() {
+        let mut env = TestEnv::default();
+        env.customization_mut().setup_enterprise_attestation(
+            Some(EnterpriseAttestationMode::VendorFacilitated),
+            Some(vec!["example.com".to_string()]),
+        );
+        let mut state = CtapState::new(&mut env);
+        test_helpers::enable_enterprise_attestation(&mut state, &mut env).unwrap();
+
+        let make_params = |prefs: &[&str]| AuthenticatorMakeCredentialParameters {
+            enterprise_attestation: Some(1),
+            attestation_formats_preference: Some(prefs.iter().map(|&s| String::from(s)).collect()),
+            ..create_minimal_make_credential_parameters()
+        };
+
+        let response = state
+            .process_make_credential(&mut env, make_params(&["none"]), DUMMY_CHANNEL)
+            .unwrap();
+        match response {
+            ResponseData::AuthenticatorMakeCredential(resp) => {
+                assert_eq!(resp.att_stmt, AttestationStatement::None);
+                assert_eq!(resp.ep_att, None);
+            }
+            _ => panic!("Invalid response type"),
+        }
+
+        for prefs in [
+            &["packed"][..],
+            &["none", "packed"],
+            &["packed", "none"],
+            &["tpm", "none"],
+            &["tpm", "packed", "none"],
+            &["tpm"],
+            &[],
+        ] {
+            let response = state
+                .process_make_credential(&mut env, make_params(prefs), DUMMY_CHANNEL)
+                .unwrap();
+            match response {
+                ResponseData::AuthenticatorMakeCredential(resp) => {
+                    assert!(matches!(resp.att_stmt, AttestationStatement::Packed(_)));
+                    assert_eq!(resp.ep_att, Some(true));
+                }
+                _ => panic!("Invalid response type"),
+            }
+        }
     }
 
     #[test]

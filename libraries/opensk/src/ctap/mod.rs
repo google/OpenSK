@@ -198,6 +198,8 @@ pub fn cbor_write(value: cbor::Value, encoded_cbor: &mut Vec<u8>) -> CtapResult<
 pub(crate) fn init(env: &mut impl Env) -> CtapResult<()> {
     env.persist().init()?;
     env.key_store().init()?;
+    #[cfg(feature = "fingerprint")]
+    env.fingerprint().init()?;
     Ok(())
 }
 
@@ -207,7 +209,7 @@ pub(crate) fn init(env: &mut impl Env) -> CtapResult<()> {
 /// can provide a pinUvAuthToken, which OpenSK always supports.
 pub(crate) fn has_user_verification(env: &mut impl Env) -> CtapResult<bool> {
     #[cfg(feature = "fingerprint")]
-    if !env.persist().template_infos()?.is_empty() {
+    if !env.fingerprint().list_enrollments()?.is_empty() {
         return Ok(true);
     }
     env.key_store().has_pin()
@@ -272,14 +274,9 @@ pub(crate) fn has_always_uv(env: &mut impl Env) -> CtapResult<bool> {
 /// Resets the all state for a CTAP Reset command.
 pub fn reset(env: &mut impl Env) -> CtapResult<()> {
     #[cfg(feature = "fingerprint")]
-    {
-        let template_infos = env.persist().template_infos()?;
-        for template_info in template_infos {
-            env.fingerprint()
-                .remove_enrollment(&template_info.template_id)?;
-            env.persist()
-                .remove_template_id(&template_info.template_id)?;
-        }
+    for template_info in env.fingerprint().list_enrollments()? {
+        env.fingerprint()
+            .remove_enrollment(&template_info.template_id)?;
     }
     env.persist().reset()?;
     env.key_store().reset()?;
@@ -1490,7 +1487,7 @@ impl<E: Env> CtapState<E> {
         ];
         #[cfg(feature = "fingerprint")]
         {
-            let has_fingerprint = !env.persist().template_infos()?.is_empty();
+            let has_fingerprint = !env.fingerprint().list_enrollments()?.is_empty();
             options.push((String::from("uv"), has_fingerprint));
             options.push((String::from("bioEnroll"), has_fingerprint));
         }
@@ -4117,12 +4114,12 @@ mod test {
         let response =
             ctap_state.process_parsed_command(&mut env, Command::AuthenticatorReset, DUMMY_CHANNEL);
         assert_eq!(response, Ok(ResponseData::AuthenticatorReset));
-        assert_eq!(env.persist().template_infos(), Ok(vec![]));
+        assert_eq!(env.fingerprint().list_enrollments(), Ok(vec![]));
         assert_eq!(
             perform_built_in_uv(&mut env, DUMMY_CHANNEL, false),
             Err(Ctap2StatusCode::CTAP2_ERR_NOT_ALLOWED)
         );
-        env.persist().store_template_id(vec![0x00]).unwrap();
+        env.fingerprint().add_enrollment(vec![0x00]).unwrap();
         assert_eq!(
             perform_built_in_uv(&mut env, DUMMY_CHANNEL, false),
             Err(Ctap2StatusCode::CTAP2_ERR_UV_INVALID)

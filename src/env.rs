@@ -32,6 +32,7 @@ mod write;
 pub(crate) fn init() -> WasefireEnv {
     WasefireEnv {
         customization: DEFAULT_CUSTOMIZATION,
+        store: persist::Store,
         user_presence: user_presence::init(),
         #[cfg(feature = "fingerprint")]
         fingerprint: fingerprint::init(),
@@ -40,6 +41,7 @@ pub(crate) fn init() -> WasefireEnv {
 
 pub(crate) struct WasefireEnv {
     customization: CustomizationImpl,
+    store: persist::Store,
     user_presence: user_presence::Impl,
     #[cfg(feature = "fingerprint")]
     fingerprint: fingerprint::Impl,
@@ -48,7 +50,7 @@ pub(crate) struct WasefireEnv {
 impl Env for WasefireEnv {
     type Rng = Self;
     type UserPresence = user_presence::Impl;
-    type Persist = Self;
+    type Persist = persist::Store;
     type KeyStore = Self;
     type Write = write::Impl;
     type Customization = CustomizationImpl;
@@ -67,7 +69,7 @@ impl Env for WasefireEnv {
     }
 
     fn persist(&mut self) -> &mut Self::Persist {
-        self
+        &mut self.store
     }
 
     fn key_store(&mut self) -> &mut Self::KeyStore {

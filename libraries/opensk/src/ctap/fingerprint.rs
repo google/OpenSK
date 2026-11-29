@@ -145,7 +145,7 @@ pub fn perform_built_in_uv<E: Env>(
     channel: Channel,
     internal_retry: bool,
 ) -> CtapResult<()> {
-    if env.persist().template_infos()?.is_empty() {
+    if env.fingerprint().list_enrollments()?.is_empty() {
         return Err(Ctap2StatusCode::CTAP2_ERR_NOT_ALLOWED);
     }
     if (env.key_store().has_pin()? && pin_retries(env)? == 0) || uv_retries(env)? == 0 {
@@ -218,24 +218,16 @@ fn check_fingerprint_loop<E: Env>(
     Err(Ctap2StatusCode::CTAP2_ERR_USER_ACTION_TIMEOUT)
 }
 
-/// Helper function to move the template ID into persistent storage.
-fn finish_enrollment<E: Env>(
-    env: &mut E,
-    enrollment_status: &mut EnrollmentStatus,
-) -> CtapResult<()> {
-    if let Some(template_id) = enrollment_status.internal_id() {
-        // The sensor already holds the template. If we can't store it, remove it from the
-        // sensor too, or it passes built-in UV without being listed or removed on reset.
-        if let Err(error) = env.persist().store_template_id(template_id.clone()) {
-            enrollment_status.clear();
-            env.fingerprint().remove_enrollment(&template_id)?;
-            return Err(error);
-        }
-    } else {
-        return Err(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR);
-    }
+/// Helper function to check that the finished enrollment reported a template ID.
+///
+/// The environment enrolls the template, so there is nothing left to store here.
+fn finish_enrollment(enrollment_status: &mut EnrollmentStatus) -> CtapResult<()> {
+    let result = match enrollment_status.internal_id() {
+        Some(_) => Ok(()),
+        None => Err(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR),
+    };
     enrollment_status.clear();
-    Ok(())
+    result
 }
 
 /// Logic for the enrollBegin subcommand.
@@ -259,7 +251,7 @@ fn enroll_begin<E: Env>(
         random_id
     };
     if remaining_samples == 0 {
-        finish_enrollment(env, enrollment_status)?;
+        finish_enrollment(enrollment_status)?;
     }
     let response = AuthenticatorBioEnrollmentResponse {
         template_id: Some(template_id),
@@ -282,13 +274,16 @@ fn enroll_capture_next_sample<E: Env>(
         return Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER);
     }
     let timeout_ms = sub_command_params.timeout_milliseconds;
-    let (sample_status, remaining_samples, hardware_id) =
-        env.fingerprint().capture_sample(timeout_ms)?;
+    // A failed capture ends the enrollment, e.g. when the sensor has no room for the template.
+    let (sample_status, remaining_samples, hardware_id) = env
+        .fingerprint()
+        .capture_sample(timeout_ms)
+        .inspect_err(|_| enrollment_status.clear())?;
     if let Some(template_id) = hardware_id {
         enrollment_status.insert_hardware_id(&template_id)?;
     }
     if remaining_samples == 0 {
-        finish_enrollment(env, enrollment_status)?;
+        finish_enrollment(enrollment_status)?;
     }
     let response = AuthenticatorBioEnrollmentResponse {
         last_enroll_sample_status: Some(sample_status),
@@ -310,7 +305,7 @@ fn cancel_current_enrollment<E: Env>(
 
 /// Logic for the enumerateEnrollments subcommand.
 fn enumerate_enrollments<E: Env>(env: &mut E) -> CtapResult<ResponseData> {
-    let template_infos = env.persist().template_infos()?;
+    let template_infos = env.fingerprint().list_enrollments()?;
     if template_infos.is_empty() {
         return Err(Ctap2StatusCode::CTAP2_ERR_INVALID_OPTION);
     }
@@ -331,8 +326,8 @@ fn set_friendly_name<E: Env>(
     if friendly_name.len() > env.customization().max_template_friendly_name() {
         return Err(Ctap2StatusCode::CTAP1_ERR_INVALID_LENGTH);
     }
-    env.persist()
-        .store_friendly_name(&template_id, friendly_name)?;
+    env.fingerprint()
+        .set_friendly_name(&template_id, friendly_name)?;
     Ok(ResponseData::AuthenticatorBioEnrollment(None))
 }
 
@@ -343,7 +338,6 @@ fn remove_enrollment<E: Env>(
 ) -> CtapResult<ResponseData> {
     let template_id = ok_or_missing(sub_command_params.template_id)?;
     // Will return an error if the template_id is unknown.
-    env.persist().remove_template_id(&template_id)?;
     env.fingerprint().remove_enrollment(&template_id)?;
     Ok(ResponseData::AuthenticatorBioEnrollment(None))
 }
@@ -467,7 +461,7 @@ mod test {
             perform_built_in_uv(&mut env, DUMMY_CHANNEL, false),
             Err(Ctap2StatusCode::CTAP2_ERR_NOT_ALLOWED)
         );
-        env.persist().store_template_id(vec![0x00]).unwrap();
+        env.fingerprint().add_enrollment(vec![0x00]).unwrap();
         assert_eq!(
             perform_built_in_uv(&mut env, DUMMY_CHANNEL, false),
             Err(Ctap2StatusCode::CTAP2_ERR_UV_INVALID)
@@ -477,7 +471,7 @@ mod test {
     #[test]
     fn test_perform_built_in_uv_unenrolled_internal_retry() {
         let mut env = TestEnv::default();
-        env.persist().store_template_id(vec![0x00]).unwrap();
+        env.fingerprint().add_enrollment(vec![0x00]).unwrap();
         if env.customization().max_uv_attempts_for_internal_retries()
             == env.customization().max_uv_retries()
         {
@@ -491,6 +485,34 @@ mod test {
                 Err(Ctap2StatusCode::CTAP2_ERR_UV_INVALID)
             );
         }
+    }
+
+    #[test]
+    fn test_perform_built_in_uv_unenrolled_template() {
+        let mut env = TestEnv::default();
+        env.create_fingerprint().unwrap();
+        assert_eq!(perform_built_in_uv(&mut env, DUMMY_CHANNEL, false), Ok(()));
+        // The sensor keeps a template that was never enrolled, so it is not listed by
+        // enumerateEnrollments and removeEnrollment can't delete it. It must not pass UV.
+        env.fingerprint().add_sensor_template();
+        assert_eq!(
+            perform_built_in_uv(&mut env, DUMMY_CHANNEL, false),
+            Err(Ctap2StatusCode::CTAP2_ERR_UV_INVALID)
+        );
+    }
+
+    #[test]
+    fn test_init_removes_unenrolled_template() {
+        let mut env = TestEnv::default();
+        env.create_fingerprint().unwrap();
+        let template_id = env.fingerprint().add_sensor_template();
+        env.fingerprint().init().unwrap();
+        // The leftover template is gone from the sensor, so the enrolled finger matches again.
+        assert_eq!(
+            env.fingerprint().remove_enrollment(&template_id),
+            Err(Ctap2StatusCode::CTAP2_ERR_INVALID_OPTION)
+        );
+        assert_eq!(perform_built_in_uv(&mut env, DUMMY_CHANNEL, false), Ok(()));
     }
 
     #[test]
@@ -747,10 +769,11 @@ mod test {
         assert_eq!(response, Err(Ctap2StatusCode::CTAP2_ERR_FP_DATABASE_FULL));
         assert_eq!(enrollment_status, EnrollmentStatus::default());
 
-        // The sensor must not keep a template that is not stored, or it would
-        // still pass built-in UV after a reset.
+        // The sensor must not keep a template without an enrollment, or it shadows the enrolled
+        // fingers during built-in UV and survives a reset.
+        assert_eq!(perform_built_in_uv(&mut env, DUMMY_CHANNEL, false), Ok(()));
         reset(&mut env).unwrap();
-        env.persist().store_template_id(vec![0x00]).unwrap();
+        env.fingerprint().add_enrollment(vec![0x00]).unwrap();
         assert_eq!(
             perform_built_in_uv(&mut env, DUMMY_CHANNEL, false),
             Err(Ctap2StatusCode::CTAP2_ERR_UV_INVALID)
@@ -1010,7 +1033,7 @@ mod test {
             template_id,
             template_friendly_name: Some(String::from("Name")),
         }];
-        assert_eq!(env.persist().template_infos(), Ok(expected));
+        assert_eq!(env.fingerprint().list_enrollments(), Ok(expected));
     }
 
     #[test]
@@ -1018,7 +1041,7 @@ mod test {
         let mut env = TestEnv::default();
         assert_eq!(env.persist().uv_count_since_last_pin_entry(), Ok(0));
 
-        env.persist().store_template_id(vec![0x00]).unwrap();
+        env.fingerprint().add_enrollment(vec![0x00]).unwrap();
         assert_eq!(
             perform_built_in_uv(&mut env, DUMMY_CHANNEL, false),
             Err(Ctap2StatusCode::CTAP2_ERR_UV_INVALID)

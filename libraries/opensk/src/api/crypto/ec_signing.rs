@@ -17,9 +17,9 @@ use crate::api::rng::Rng;
 use alloc::vec::Vec;
 
 /// Container for all ECDSA cryptographic material.
-pub trait Ecdsa {
-    type SecretKey: EcSecretKey<PublicKey = Self::PublicKey, Signature = Self::Signature>;
-    type PublicKey: EcPublicKey<Signature = Self::Signature>;
+pub trait Ecdsa<const N: usize = EC_FIELD_SIZE> {
+    type SecretKey: EcSecretKey<N, PublicKey = Self::PublicKey, Signature = Self::Signature>;
+    type PublicKey: EcPublicKey<N, Signature = Self::Signature>;
     type Signature: EcSignature;
 }
 
@@ -36,8 +36,8 @@ pub trait Ed25519 {
 pub struct Error;
 
 /// ECDSA signing key.
-pub trait EcSecretKey: Sized {
-    type PublicKey: EcPublicKey;
+pub trait EcSecretKey<const N: usize = EC_FIELD_SIZE>: Sized {
+    type PublicKey: EcPublicKey<N>;
     type Signature: EcSignature;
 
     /// Generates a new random secret key.
@@ -73,11 +73,11 @@ pub trait EcSecretKey: Sized {
 }
 
 /// ECDSA verifying key.
-pub trait EcPublicKey: Sized {
+pub trait EcPublicKey<const N: usize = EC_FIELD_SIZE>: Sized {
     type Signature: EcSignature;
 
     /// Writes the public key coordinates into the passed in parameters.
-    fn to_coordinates(&self, x: &mut [u8; EC_FIELD_SIZE], y: &mut [u8; EC_FIELD_SIZE]);
+    fn to_coordinates(&self, x: &mut [u8; N], y: &mut [u8; N]);
 }
 
 /// ECDSA signature.

@@ -49,12 +49,14 @@ To keep your storage, use the `--update` flag with the below flash script.
 
 ## Features
 
-The applet provides a few customization features (all disabled by default):
+The applet's Cargo features are opt-in. The flash script enables `config-command`
+and `ctap1` by default, and also enables `es384` on `nrf52840_dongle`.
 
 - `config-command` recommended, enables the authenticatorConfig CTAP command
 - `ctap1` recommended, enables CTAP 1 (the applet always implements CTAP 2)
 - `debug` enables logging of the applet's debug messages
 - `ed25519` enables support for Ed25519 (the applet always implements ECDSA P-256)
+- `es384` enables ECDSA P-384/SHA-384 credentials
 - `fingerprint` enables support for fingerprints (requires a sensor)
 
 We provide a `flash.sh` script to flash the OpenSK applet for each platform.

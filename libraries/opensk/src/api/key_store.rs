@@ -352,7 +352,6 @@ fn extract_map(cbor_value: cbor::Value) -> Result<Vec<(cbor::Value, cbor::Value)
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::api::customization::Customization;
     use crate::api::private_key::PrivateKey;
     use crate::ctap::data_formats::SignatureAlgorithm;
     use crate::env::test::TestEnv;
@@ -531,10 +530,21 @@ mod test {
     fn test_wrap_credential_max_size() {
         // The CBOR encoding length is variadic and depends on size of fields. Ensure that contents
         // still fit into the padded size when we use maximum length entries.
+        check_wrap_credential_max_size(SignatureAlgorithm::Es256);
+        #[cfg(feature = "es384")]
+        check_wrap_credential_max_size(SignatureAlgorithm::Es384);
+    }
+
+    fn check_wrap_credential_max_size(algorithm: SignatureAlgorithm) {
         let mut env = TestEnv::default();
-        let mut credential_source = generate_credential_source(&mut env, SignatureAlgorithm::Es256);
-        credential_source.cred_blob = Some(vec![0xAA; env.customization().max_cred_blob_length()]);
-        let credential_id = env.key_store().wrap_credential(credential_source);
-        assert!(credential_id.is_ok());
+        let mut source = generate_credential_source(&mut env, algorithm);
+        // The largest credBlob permitted by Customization.
+        source.cred_blob = Some(vec![0xAA; 64]);
+        let id = env.key_store().wrap_credential(source.clone()).unwrap();
+        assert_eq!(id.len(), CBOR_CREDENTIAL_ID_SIZE);
+        assert_eq!(
+            env.key_store().unwrap_credential(&id, &source.rp_id_hash),
+            Ok(Some(source))
+        );
     }
 }

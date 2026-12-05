@@ -15,6 +15,8 @@
 pub mod aes256;
 pub mod ec_signing;
 pub mod ecdh;
+#[cfg(feature = "es384")]
+pub mod es384;
 #[cfg(feature = "software_crypto")]
 pub mod rust_crypto;
 #[cfg(feature = "software_crypto")]
@@ -57,6 +59,8 @@ pub trait Crypto {
     type Aes256: Aes256;
     type Ecdh: Ecdh;
     type Ecdsa: Ecdsa;
+    #[cfg(feature = "es384")]
+    type Ecdsa384: Ecdsa<48>;
     #[cfg(feature = "ed25519")]
     type Ed25519: Ed25519;
     type Sha256: Sha256;

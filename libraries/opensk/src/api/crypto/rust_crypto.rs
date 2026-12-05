@@ -59,6 +59,8 @@ impl Crypto for SoftwareCrypto {
     type Aes256 = SoftwareAes256;
     type Ecdh = SoftwareEcdh;
     type Ecdsa = SoftwareEcdsa;
+    #[cfg(feature = "es384")]
+    type Ecdsa384 = super::es384::SoftwareEs384;
     #[cfg(feature = "ed25519")]
     type Ed25519 = SoftwareEd25519;
     type Sha256 = SoftwareSha256;

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::apdu::{Apdu, ApduStatusCode};
+use super::data_formats::SignatureAlgorithm;
 use super::{CtapState, filter_listed_credential};
 use crate::api::crypto::EC_FIELD_SIZE;
 use crate::api::crypto::ec_signing::{self, EcPublicKey, EcSecretKey, EcSignature};
@@ -329,6 +330,12 @@ impl Ctap1Command {
             .map_err(|_| Ctap1StatusCode::SW_WRONG_DATA)?;
         let credential_source = filter_listed_credential(credential_source, false)
             .ok_or(Ctap1StatusCode::SW_WRONG_DATA)?;
+        // U2F only supports ES256, including for the check-only operation.
+        let key = PrivateKey::<E>::from_cbor(credential_source.wrapped_private_key)
+            .map_err(|_| Ctap1StatusCode::SW_WRONG_DATA)?;
+        if key.signature_algorithm() != SignatureAlgorithm::Es256 {
+            return Err(Ctap1StatusCode::SW_WRONG_DATA);
+        }
         if flags == Ctap1Flags::CheckOnly {
             return Err(Ctap1StatusCode::SW_COND_USE_NOT_SATISFIED);
         }
@@ -348,9 +355,7 @@ impl Ctap1Command {
             .generate_auth_data(env, &application, user_presence)
             .map_err(|_| Ctap1StatusCode::SW_WRONG_DATA)?;
         signature_data.extend(&challenge);
-        let private_key = PrivateKey::<E>::from_cbor(credential_source.wrapped_private_key)
-            .map_err(|_| Ctap1StatusCode::SW_INTERNAL_EXCEPTION)?;
-        let signature = private_key
+        let signature = key
             .sign_and_encode(&signature_data)
             .map_err(|_| Ctap1StatusCode::SW_INTERNAL_EXCEPTION)?;
 
@@ -462,6 +467,39 @@ mod test {
             Err(Ctap1StatusCode::SW_INTERNAL_EXCEPTION)
         );
         env.fail_signing(false);
+    }
+
+    #[test]
+    #[cfg(feature = "es384")]
+    fn es384_handle_is_invalid_for_u2f() {
+        let mut env = TestEnv::default();
+        let mut state = CtapState::new(&mut env);
+        let key = PrivateKey::new(&mut env, SignatureAlgorithm::Es384).unwrap();
+        let handle = env
+            .key_store()
+            .wrap_credential(CredentialSource {
+                wrapped_private_key: key.to_cbor(),
+                rp_id_hash: TEST_APPLICATION,
+                cred_protect_policy: None,
+                cred_blob: None,
+            })
+            .unwrap();
+        let counter = env.persist().global_signature_counter().unwrap();
+        assert!(!state.u2f_up_state.consume_up(&mut env));
+        state.u2f_up_state.grant_up(&mut env);
+        for flags in [
+            Ctap1Flags::CheckOnly,
+            Ctap1Flags::EnforceUpAndSign,
+            Ctap1Flags::DontEnforceUpAndSign,
+        ] {
+            let message = create_authenticate_message(&TEST_APPLICATION, flags, &handle);
+            assert_eq!(
+                Ctap1Command::process_command(&mut env, &message, &mut state),
+                Err(Ctap1StatusCode::SW_WRONG_DATA)
+            );
+        }
+        assert_eq!(env.persist().global_signature_counter().unwrap(), counter);
+        assert!(state.u2f_up_state.consume_up(&mut env));
     }
 
     #[test]

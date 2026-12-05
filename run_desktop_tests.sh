@@ -19,7 +19,7 @@ export RUSTFLAGS="-D warnings"
 
 ./fuzzing_setup.sh
 
-MOST_FEATURES=config-command,ctap1,debug,ed25519,fingerprint
+MOST_FEATURES=config-command,ctap1,debug,ed25519,es384,fingerprint
 
 echo "Checking that OpenSK builds properly..."
 cargo check --lib --target=thumbv7em-none-eabi

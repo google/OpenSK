@@ -114,11 +114,16 @@ pub const FIDO2_VERSION_STRING: &str = "FIDO_2_0";
 pub const U2F_VERSION_STRING: &str = "U2F_V2";
 pub const FIDO2_1_VERSION_STRING: &str = "FIDO_2_1";
 
-// We currently only support one algorithm for signatures: ES256.
-// This algorithm is requested in MakeCredential and advertized in GetInfo.
+// Credential algorithms accepted by MakeCredential and advertised in GetInfo.
 pub const ES256_CRED_PARAM: PublicKeyCredentialParameter = PublicKeyCredentialParameter {
     cred_type: PublicKeyCredentialType::PublicKey,
     alg: SignatureAlgorithm::Es256,
+};
+
+#[cfg(feature = "es384")]
+pub const ES384_CRED_PARAM: PublicKeyCredentialParameter = PublicKeyCredentialParameter {
+    cred_type: PublicKeyCredentialType::PublicKey,
+    alg: SignatureAlgorithm::Es384,
 };
 
 #[cfg(feature = "ed25519")]
@@ -129,6 +134,8 @@ pub const EDDSA_CRED_PARAM: PublicKeyCredentialParameter = PublicKeyCredentialPa
 
 const SUPPORTED_CRED_PARAMS: &[PublicKeyCredentialParameter] = &[
     ES256_CRED_PARAM,
+    #[cfg(feature = "es384")]
+    ES384_CRED_PARAM,
     #[cfg(feature = "ed25519")]
     EDDSA_CRED_PARAM,
 ];
@@ -1136,7 +1143,7 @@ impl<E: Env> CtapState<E> {
         } else {
             None
         };
-        let (signature, x5c) = match attestation_id {
+        let (attestation_alg, signature, x5c) = match attestation_id {
             Some(id) => {
                 let Attestation {
                     wrapped_private_key,
@@ -1148,14 +1155,19 @@ impl<E: Env> CtapState<E> {
                 let attestation_key = EcdsaSk::<E>::import(&wrapped_private_key)
                     .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
                 (
+                    SignatureAlgorithm::Es256,
                     attestation_key.sign(&signature_data)?.to_der(),
                     Some(vec![certificate]),
                 )
             }
-            None => (private_key.sign_and_encode(&signature_data)?, None),
+            None => (
+                algorithm,
+                private_key.sign_and_encode(&signature_data)?,
+                None,
+            ),
         };
         let attestation_statement = PackedAttestationStatement {
-            alg: algorithm as i64,
+            alg: attestation_alg as i64,
             sig: signature,
             x5c,
             ecdaa_key_id: None,
@@ -1868,6 +1880,133 @@ mod test {
     }
 
     #[test]
+    fn es384_negotiation() {
+        let es384 = PublicKeyCredentialParameter {
+            cred_type: PublicKeyCredentialType::PublicKey,
+            alg: SignatureAlgorithm::from(-35),
+        };
+        let offered = [es384.clone(), ES256_CRED_PARAM];
+        let preferred = get_preferred_cred_param(&offered).unwrap();
+        if cfg!(feature = "es384") {
+            assert_eq!(preferred, &es384);
+            assert_eq!(get_preferred_cred_param(&offered[..1]), Some(&es384));
+        } else {
+            assert_eq!(preferred, &ES256_CRED_PARAM);
+            assert_eq!(get_preferred_cred_param(&offered[..1]), None);
+        }
+        assert_eq!(
+            get_preferred_cred_param(&[ES256_CRED_PARAM, es384]),
+            Some(&ES256_CRED_PARAM)
+        );
+    }
+
+    #[cfg(feature = "es384")]
+    #[test]
+    fn es384_registration_and_assertion() {
+        use p384::ecdsa::{Signature, VerifyingKey, signature::Verifier};
+        use sk_cbor::destructure_cbor_map;
+
+        for resident in [false, true] {
+            let mut env = TestEnv::default();
+            let mut state = CtapState::new(&mut env);
+            let mut make = create_minimal_make_credential_parameters();
+            make.pub_key_cred_params = vec![ES384_CRED_PARAM];
+            make.options.rk = resident;
+            let registration_hash = Sha::<TestEnv>::digest(b"registration client data");
+            make.client_data_hash = registration_hash.to_vec();
+            let ResponseData::AuthenticatorMakeCredential(reg) = state
+                .process_make_credential(&mut env, make, DUMMY_CHANNEL)
+                .unwrap()
+            else {
+                panic!("expected registration")
+            };
+
+            let id_len = u16::from_be_bytes(reg.auth_data[53..55].try_into().unwrap()) as usize;
+            let id = reg.auth_data[55..55 + id_len].to_vec();
+            let cose = cbor_read(&reg.auth_data[55 + id_len..]).unwrap();
+            destructure_cbor_map! {
+                let { 1 => kty, 3 => alg, -1 => curve, -2 => x, -3 => y, } =
+                    cose.extract_map().unwrap();
+            }
+            assert_eq!(kty.unwrap().extract_integer(), Some(2));
+            assert_eq!(alg.unwrap().extract_integer(), Some(-35));
+            assert_eq!(curve.unwrap().extract_integer(), Some(2));
+            let x = x.unwrap().extract_byte_string().unwrap();
+            let y = y.unwrap().extract_byte_string().unwrap();
+            assert_eq!((x.len(), y.len()), (48, 48));
+            let public_key =
+                VerifyingKey::from_sec1_bytes(&[&[4], &x[..], &y[..]].concat()).unwrap();
+            assert_eq!(reg.att_stmt.alg, -35);
+            assert!(reg.att_stmt.x5c.is_none());
+            public_key
+                .verify(
+                    &[reg.auth_data.as_slice(), &registration_hash].concat(),
+                    &Signature::from_der(&reg.att_stmt.sig).unwrap(),
+                )
+                .unwrap();
+
+            let mut state = CtapState::new(&mut env);
+            let mut get = assertion_parameters();
+            let assertion_hash = Sha::<TestEnv>::digest(b"assertion client data");
+            get.client_data_hash = assertion_hash.to_vec();
+            if !resident {
+                assert_eq!(id_len, CBOR_CREDENTIAL_ID_SIZE);
+                get.allow_list = Some(vec![PublicKeyCredentialDescriptor {
+                    key_type: PublicKeyCredentialType::PublicKey,
+                    key_id: id,
+                    transports: None,
+                }]);
+            }
+            let ResponseData::AuthenticatorGetAssertion(assertion) = state
+                .process_get_assertion(&mut env, get, DUMMY_CHANNEL)
+                .unwrap()
+            else {
+                panic!("expected assertion")
+            };
+            assert_eq!(
+                &assertion.auth_data[..32],
+                &Sha::<TestEnv>::digest(TEST_RP_ID.as_bytes())
+            );
+            public_key
+                .verify(
+                    &[assertion.auth_data.as_slice(), &assertion_hash].concat(),
+                    &Signature::from_der(&assertion.signature).unwrap(),
+                )
+                .unwrap();
+        }
+    }
+
+    #[cfg(feature = "es384")]
+    #[test]
+    fn es384_batch_attestation_uses_attestation_key_algorithm() {
+        use p256::ecdsa::{Signature, SigningKey, signature::Verifier};
+
+        let mut env = TestEnv::default();
+        configure_batch_attestation(&mut env);
+        let mut state = CtapState::new(&mut env);
+        let mut make = create_minimal_make_credential_parameters();
+        make.pub_key_cred_params = vec![ES384_CRED_PARAM];
+        let client_hash = Sha::<TestEnv>::digest(b"registration client data");
+        make.client_data_hash = client_hash.to_vec();
+        let ResponseData::AuthenticatorMakeCredential(reg) = state
+            .process_make_credential(&mut env, make, DUMMY_CHANNEL)
+            .unwrap()
+        else {
+            panic!("expected registration")
+        };
+        assert_eq!(reg.att_stmt.alg, -7);
+        assert_eq!(reg.att_stmt.x5c, Some(vec![vec![0x99; 20]]));
+        let attestation_key = SigningKey::from_slice(&[0x41; 32]).unwrap();
+        attestation_key
+            .verifying_key()
+            .verify(
+                &[reg.auth_data.as_slice(), &client_hash].concat(),
+                &Signature::from_der(&reg.att_stmt.sig).unwrap(),
+            )
+            .unwrap();
+    }
+
+    #[test]
     fn make_credential_reports_key_generation_failure() {
         for parameter in SUPPORTED_CRED_PARAMS {
             let mut env = TestEnv::default();
@@ -1888,6 +2027,8 @@ mod test {
         for (parameter, batch) in [
             (ES256_CRED_PARAM, false),
             (ES256_CRED_PARAM, true),
+            #[cfg(feature = "es384")]
+            (ES384_CRED_PARAM, false),
             #[cfg(feature = "ed25519")]
             (EDDSA_CRED_PARAM, false),
         ] {

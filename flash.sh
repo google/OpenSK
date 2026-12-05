@@ -15,13 +15,14 @@
 
 set -e
 
-FEATURES="ctap1,config-command"
+DEFAULT_FEATURES="ctap1,config-command"
+unset FEATURES
 
 usage() {
   echo "Usage: $0 [options] <target>"
   echo ""
   echo "Options:"
-  echo "  --features=<features>  Comma-separated list of features to enable (default: $FEATURES)"
+  echo "  --features=<features>  Comma-separated list of features to enable (default: $DEFAULT_FEATURES, plus es384 on nrf52840_dongle)"
   echo "  --update               Update instead of flashing (preserves storage)"
   echo ""
   echo "Targets:"
@@ -77,6 +78,11 @@ if [ ! -d "$WASEFIRE_DIR" ] || [ -z "$(ls -A "$WASEFIRE_DIR")" ]; then
 fi
 
 cd "$WASEFIRE_DIR"
+
+if [[ "$TARGET" = nrf52840_dongle ]]; then
+  DEFAULT_FEATURES+=",es384"
+fi
+FEATURES=${FEATURES-$DEFAULT_FEATURES}
 
 echo "Flashing target: $TARGET"
 echo "With features: $FEATURES"

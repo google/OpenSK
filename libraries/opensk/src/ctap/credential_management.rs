@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::client_pin::{ClientPin, PinPermission};
-use super::command::AuthenticatorCredentialManagementParameters;
+use super::command::{AuthenticatorCredentialManagementParameters, MAX_USER_HANDLE_LENGTH};
 use super::data_formats::{
     CredentialManagementSubCommand, CredentialManagementSubCommandParameters,
     PublicKeyCredentialDescriptor, PublicKeyCredentialRpEntity, PublicKeyCredentialSource,
@@ -253,6 +253,12 @@ fn process_update_user_information<E: Env>(
         .ok_or(Ctap2StatusCode::CTAP2_ERR_MISSING_PARAMETER)?;
     if credential_id.key_type != PublicKeyCredentialType::PublicKey {
         return Err(Ctap2StatusCode::CTAP2_ERR_NO_CREDENTIALS);
+    }
+    // WebAuthn requires the user handle to be between 1 and 64 bytes long. Browsers check
+    // this on their side, but nothing prevents other software from talking to us directly
+    // with an oversized handle, which would only fail later, when storing the credential.
+    if user.user_id.is_empty() || user.user_id.len() > MAX_USER_HANDLE_LENGTH {
+        return Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER);
     }
     check_rp_id_permissions(env, client_pin, &credential_id.key_id)?;
     // This input is user provided, so we crop it to 64 byte for storage, like
@@ -1083,6 +1089,78 @@ mod test {
         assert_eq!(updated_credential.user_name.unwrap().len(), 64);
         // The 64-byte cut is moved before the incomplete 2-byte character.
         assert_eq!(updated_credential.user_display_name.unwrap().len(), 63);
+    }
+
+    #[test]
+    fn test_process_update_user_information_user_handle_length() {
+        let mut env = TestEnv::default();
+        let key_agreement_key = EcdhSk::<TestEnv>::random(env.rng());
+        let pin_uv_auth_token = [0x55; 32];
+        let client_pin = ClientPin::<TestEnv>::new_test(
+            &mut env,
+            key_agreement_key,
+            pin_uv_auth_token,
+            PinUvAuthProtocol::V1,
+        );
+        let mut credential_source = create_credential_source(&mut env);
+        credential_source.credential_id = vec![0x1D; 32];
+
+        let mut ctap_state = CtapState::new(&mut env);
+        ctap_state.client_pin = client_pin;
+
+        credential_store::store_credential(&mut env, credential_source).unwrap();
+        env.persist().set_pin(&[0u8; 16], 4).unwrap();
+
+        let credential_id = PublicKeyCredentialDescriptor {
+            key_type: PublicKeyCredentialType::PublicKey,
+            key_id: vec![0x1D; 32],
+            transports: None, // You can set USB as a hint here.
+        };
+        for user_handle in [Vec::new(), vec![0x00; MAX_USER_HANDLE_LENGTH + 1]] {
+            let new_user = PublicKeyCredentialUserEntity {
+                user_id: user_handle,
+                user_name: Some("new_name".to_string()),
+                user_display_name: Some("new_display_name".to_string()),
+                user_icon: None,
+            };
+            let sub_command_params = cbor_map! {
+                0x02 => credential_id.clone(),
+                0x03 => new_user,
+            };
+            let mut management_data =
+                vec![CredentialManagementSubCommand::UpdateUserInformation as u8];
+            super::super::cbor_write(sub_command_params.clone(), &mut management_data).unwrap();
+            let pin_uv_auth_param = authenticate_pin_uv_auth_token(
+                &pin_uv_auth_token,
+                &management_data,
+                PinUvAuthProtocol::V1,
+            );
+
+            let cred_management_params = AuthenticatorCredentialManagementParameters {
+                sub_command: CredentialManagementSubCommand::UpdateUserInformation,
+                sub_command_params: Some(sub_command_params),
+                pin_uv_auth_protocol: Some(PinUvAuthProtocol::V1),
+                pin_uv_auth_param: Some(pin_uv_auth_param),
+            };
+            let cred_management_response = process_credential_management(
+                &mut env,
+                &mut ctap_state.stateful_command_permission,
+                &mut ctap_state.client_pin,
+                cred_management_params,
+                DUMMY_CHANNEL,
+            );
+            assert_eq!(
+                cred_management_response,
+                Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER)
+            );
+        }
+
+        // The stored user handle is unchanged.
+        let updated_credential =
+            credential_store::find_credential(&mut env, "example.com", &[0x1D; 32])
+                .unwrap()
+                .unwrap();
+        assert_eq!(updated_credential.user_handle, vec![0x01]);
     }
 
     #[test]

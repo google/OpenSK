@@ -289,6 +289,12 @@ impl TryFrom<cbor::Value> for AuthenticatorGetAssertionParameters {
         }
 
         let rp_id = extract_text_string(ok_or_missing(rp_id)?)?;
+        // An empty or longer RP ID is not a valid domain string, so WebAuthn rejects it before
+        // the request reaches us. Nothing enforces that limit for software that talks CTAP
+        // directly over USB HID, and hashing such a value is a waste of cycles at best.
+        if rp_id.is_empty() || rp_id.len() > MAX_RP_ID_LENGTH {
+            return Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER);
+        }
         let client_data_hash = extract_byte_string(ok_or_missing(client_data_hash)?)?;
 
         let allow_list = match allow_list {
@@ -856,6 +862,40 @@ mod test {
             returned_get_assertion_parameters,
             expected_get_assertion_parameters
         );
+    }
+
+    #[test]
+    fn test_from_cbor_get_assertion_parameters_empty_rp_id() {
+        let cbor_value = cbor_map! {
+            0x01 => "",
+            0x02 => vec![0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F],
+        };
+        assert_eq!(
+            AuthenticatorGetAssertionParameters::try_from(cbor_value),
+            Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER)
+        );
+    }
+
+    #[test]
+    fn test_from_cbor_get_assertion_parameters_rp_id_too_long() {
+        let cbor_value = cbor_map! {
+            0x01 => "r".repeat(MAX_RP_ID_LENGTH + 1),
+            0x02 => vec![0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F],
+        };
+        assert_eq!(
+            AuthenticatorGetAssertionParameters::try_from(cbor_value),
+            Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER)
+        );
+    }
+
+    #[test]
+    fn test_from_cbor_get_assertion_parameters_longest_rp_id() {
+        let cbor_value = cbor_map! {
+            0x01 => "r".repeat(MAX_RP_ID_LENGTH),
+            0x02 => vec![0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F],
+        };
+        let parsed = AuthenticatorGetAssertionParameters::try_from(cbor_value).unwrap();
+        assert_eq!(parsed.rp_id.len(), MAX_RP_ID_LENGTH);
     }
 
     #[test]

@@ -15,14 +15,13 @@
 
 set -e
 
-DEFAULT_FEATURES="ctap1,config-command"
-unset FEATURES
+FEATURES="ctap1,config-command,es384"
 
 usage() {
   echo "Usage: $0 [options] <target>"
   echo ""
   echo "Options:"
-  echo "  --features=<features>  Comma-separated list of features to enable (default: $DEFAULT_FEATURES, plus es384 on nrf52840_dongle)"
+  echo "  --features=<features>  Comma-separated list of features to enable (default: $FEATURES)"
   echo "  --update               Update instead of flashing (preserves storage)"
   echo ""
   echo "Targets:"
@@ -79,11 +78,6 @@ fi
 
 cd "$WASEFIRE_DIR"
 
-if [[ "$TARGET" = nrf52840_dongle ]]; then
-  DEFAULT_FEATURES+=",es384"
-fi
-FEATURES=${FEATURES-$DEFAULT_FEATURES}
-
 echo "Flashing target: $TARGET"
 echo "With features: $FEATURES"
 
@@ -91,6 +85,9 @@ SOFTWARE_CRYPTO_FEATURES="software-crypto-aes256-cbc"
 SOFTWARE_CRYPTO_FEATURES+=",software-crypto-hmac-sha256"
 SOFTWARE_CRYPTO_FEATURES+=",software-crypto-p256-ecdh"
 SOFTWARE_CRYPTO_FEATURES+=",software-crypto-p256-ecdsa"
+if [[ ",$FEATURES," == *",es384,"* ]]; then
+  SOFTWARE_CRYPTO_FEATURES+=",software-crypto-p384-ecdsa"
+fi
 
 case $TARGET in
   host)

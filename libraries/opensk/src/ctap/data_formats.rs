@@ -14,11 +14,15 @@
 
 use super::status_code::Ctap2StatusCode;
 use crate::api::crypto::EC_FIELD_SIZE;
+#[cfg(feature = "es384")]
+use crate::api::crypto::EC_P384_FIELD_SIZE;
 use crate::api::crypto::ec_signing::EcPublicKey;
 #[cfg(feature = "ed25519")]
 use crate::api::crypto::ec_signing::EdPublicKey;
 use crate::api::crypto::ecdh::PublicKey as _;
 use crate::ctap::status_code::CtapResult;
+#[cfg(feature = "es384")]
+use crate::env::Ecdsa384Pk;
 #[cfg(feature = "ed25519")]
 use crate::env::Ed25519Pk;
 use crate::env::{EcdhPk, EcdsaPk, Env};
@@ -783,7 +787,7 @@ impl CoseKey {
     }
 
     #[cfg(feature = "es384")]
-    pub(crate) fn from_es384_public_key(pk: impl EcPublicKey<48>) -> Self {
+    pub fn from_es384_public_key<E: Env>(pk: Ecdsa384Pk<E>) -> Self {
         Self::from_ecdsa_key(pk, ES384_ALGORITHM, Self::P_384_CURVE)
     }
 
@@ -888,7 +892,7 @@ impl TryFrom<cbor::Value> for CoseKey {
                 EC_FIELD_SIZE
             }
             #[cfg(feature = "es384")]
-            (ES384_ALGORITHM, Self::EC2_KEY_TYPE, Self::P_384_CURVE) => 48,
+            (ES384_ALGORITHM, Self::EC2_KEY_TYPE, Self::P_384_CURVE) => EC_P384_FIELD_SIZE,
             #[cfg(feature = "ed25519")]
             (EDDSA_ALGORITHM, Self::OKP_KEY_TYPE, Self::ED25519_CURVE) => EC_FIELD_SIZE,
             _ => return Err(Ctap2StatusCode::CTAP2_ERR_UNSUPPORTED_ALGORITHM),
@@ -1229,6 +1233,8 @@ mod test {
     use crate::api::crypto::ec_signing::EdSecretKey;
     use crate::api::private_key::PrivateKey;
     use crate::api::rng::Rng;
+    #[cfg(feature = "es384")]
+    use crate::env::Ecdsa384Sk;
     #[cfg(feature = "ed25519")]
     use crate::env::Ed25519Sk;
     use crate::env::test::TestEnv;
@@ -1968,16 +1974,32 @@ mod test {
                 1 => 2, 3 => -35, -1 => curve, -2 => vec![0u8; x_size], -3 => vec![0u8; y_size],
             }
         };
-        let encoded = key(2, 48, 48);
+        let encoded = key(2, EC_P384_FIELD_SIZE, EC_P384_FIELD_SIZE);
         let parsed = CoseKey::try_from(encoded.clone()).unwrap();
         assert_eq!(cbor::Value::from(parsed.clone()), encoded);
-        assert!(matches!(
-            parsed.try_into_ecdh_public_key::<TestEnv>(),
+        assert_eq!(
+            parsed.try_into_ecdh_public_key::<TestEnv>().err(),
+            Some(Ctap2StatusCode::CTAP2_ERR_UNSUPPORTED_ALGORITHM)
+        );
+        assert_eq!(
+            CoseKey::try_from(key(1, EC_P384_FIELD_SIZE, EC_P384_FIELD_SIZE)),
             Err(Ctap2StatusCode::CTAP2_ERR_UNSUPPORTED_ALGORITHM)
-        ));
-        assert!(CoseKey::try_from(key(1, 48, 48)).is_err());
-        assert!(CoseKey::try_from(key(2, 32, 48)).is_err());
-        assert!(CoseKey::try_from(key(2, 48, 47)).is_err());
+        );
+        assert_eq!(
+            CoseKey::try_from(key(2, EC_FIELD_SIZE, EC_P384_FIELD_SIZE)),
+            Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER)
+        );
+        assert_eq!(
+            CoseKey::try_from(key(2, EC_P384_FIELD_SIZE, EC_P384_FIELD_SIZE - 1)),
+            Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER)
+        );
+        let missing_y = cbor_map! {
+            1 => 2, 3 => -35, -1 => 2, -2 => vec![0u8; EC_P384_FIELD_SIZE],
+        };
+        assert_eq!(
+            CoseKey::try_from(missing_y),
+            Err(Ctap2StatusCode::CTAP2_ERR_MISSING_PARAMETER)
+        );
     }
 
     #[test]
@@ -2083,6 +2105,21 @@ mod test {
         assert_eq!(cose_key.x_bytes, x_bytes);
         assert_eq!(cose_key.y_bytes.as_deref(), Some(y_bytes.as_slice()));
         assert_eq!(cose_key.algorithm, ES256_ALGORITHM);
+    }
+
+    #[test]
+    #[cfg(feature = "es384")]
+    fn test_from_cose_key_es384() {
+        let mut env = TestEnv::default();
+        let es384_sk = Ecdsa384Sk::<TestEnv>::random(env.rng()).unwrap();
+        let es384_pk = es384_sk.public_key();
+        let mut x_bytes = [0u8; EC_P384_FIELD_SIZE];
+        let mut y_bytes = [0u8; EC_P384_FIELD_SIZE];
+        es384_pk.to_coordinates(&mut x_bytes, &mut y_bytes);
+        let cose_key = CoseKey::from_es384_public_key::<TestEnv>(es384_pk);
+        assert_eq!(cose_key.x_bytes, x_bytes);
+        assert_eq!(cose_key.y_bytes.as_deref(), Some(y_bytes.as_slice()));
+        assert_eq!(cose_key.algorithm, ES384_ALGORITHM);
     }
 
     #[test]

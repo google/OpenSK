@@ -331,9 +331,12 @@ impl Ctap1Command {
         let credential_source = filter_listed_credential(credential_source, false)
             .ok_or(Ctap1StatusCode::SW_WRONG_DATA)?;
         // U2F only supports ES256, including for the check-only operation.
-        let key = PrivateKey::<E>::from_cbor(credential_source.wrapped_private_key)
-            .map_err(|_| Ctap1StatusCode::SW_WRONG_DATA)?;
-        if key.signature_algorithm() != SignatureAlgorithm::Es256 {
+        // Parse the algorithm tag without importing the key to avoid expensive
+        // key derivation on CheckOnly or while polling for user presence.
+        let (algorithm, wrapped_bytes) =
+            PrivateKey::<E>::parse_cbor(credential_source.wrapped_private_key)
+                .map_err(|_| Ctap1StatusCode::SW_WRONG_DATA)?;
+        if algorithm != SignatureAlgorithm::Es256 {
             return Err(Ctap1StatusCode::SW_WRONG_DATA);
         }
         if flags == Ctap1Flags::CheckOnly {
@@ -355,7 +358,9 @@ impl Ctap1Command {
             .generate_auth_data(env, &application, user_presence)
             .map_err(|_| Ctap1StatusCode::SW_WRONG_DATA)?;
         signature_data.extend(&challenge);
-        let signature = key
+        let private_key = PrivateKey::<E>::from_raw(algorithm, &wrapped_bytes)
+            .map_err(|_| Ctap1StatusCode::SW_INTERNAL_EXCEPTION)?;
+        let signature = private_key
             .sign_and_encode(&signature_data)
             .map_err(|_| Ctap1StatusCode::SW_INTERNAL_EXCEPTION)?;
 

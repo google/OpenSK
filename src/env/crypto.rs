@@ -30,7 +30,7 @@ impl Crypto for WasefireEnv {
     type Ecdh = Self;
     type Ecdsa = Self;
     #[cfg(feature = "es384")]
-    type Ecdsa384 = opensk::api::crypto::es384::SoftwareEs384;
+    type Ecdsa384 = Self;
     #[cfg(feature = "ed25519")]
     type Ed25519 = Self;
     type Sha256 = sha256::Impl;

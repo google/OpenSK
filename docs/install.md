@@ -49,8 +49,8 @@ To keep your storage, use the `--update` flag with the below flash script.
 
 ## Features
 
-The applet's Cargo features are opt-in. The flash script enables `config-command`
-and `ctap1` by default, and also enables `es384` on `nrf52840_dongle`.
+The applet's Cargo features are opt-in. The flash script enables
+`config-command`, `ctap1`, and `es384` by default.
 
 - `config-command` recommended, enables the authenticatorConfig CTAP command
 - `ctap1` recommended, enables CTAP 1 (the applet always implements CTAP 2)
@@ -79,7 +79,9 @@ The applet needs the platform to implement the following features of the board A
 - `api-crypto-hmac-sha256`
 - `api-crypto-p256-ecdh`
 - `api-crypto-p256-ecdsa`
+- `api-crypto-p384-ecdsa` if the applet `es384` feature is enabled
 - `api-crypto-sha256`
+- `api-crypto-sha384` if the applet `es384` feature is enabled
 - `api-fingerprint-matcher` if the applet `fingerprint` feature is enabled
 - `api-led`
 - `api-rng`

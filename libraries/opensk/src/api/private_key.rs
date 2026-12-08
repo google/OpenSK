@@ -74,7 +74,7 @@ impl<E: Env> PrivateKey<E> {
         Ok(match self {
             PrivateKey::Ecdsa(key) => CoseKey::from_ecdsa_public_key::<E>(key.public_key()),
             #[cfg(feature = "es384")]
-            PrivateKey::Es384(key) => CoseKey::from_es384_public_key(key.public_key()),
+            PrivateKey::Es384(key) => CoseKey::from_es384_public_key::<E>(key.public_key()),
             #[cfg(feature = "ed25519")]
             PrivateKey::Ed25519(key) => CoseKey::from_ed25519_public_key::<E>(key.public_key()),
         })
@@ -121,26 +121,38 @@ impl<E: Env> PrivateKey<E> {
         ]
     }
 
-    pub fn from_cbor(cbor_value: cbor::Value) -> CtapResult<Self> {
+    /// Extracts the signature algorithm and wrapped key bytes from CBOR without importing the key.
+    pub fn parse_cbor(cbor_value: cbor::Value) -> CtapResult<(SignatureAlgorithm, Vec<u8>)> {
         let mut array = extract_array(cbor_value)?;
         if array.len() != 2 {
             return Err(Ctap2StatusCode::CTAP2_ERR_INVALID_CBOR);
         }
         let wrapped_bytes = extract_byte_string(array.pop().unwrap())?;
-        match SignatureAlgorithm::try_from(array.pop().unwrap())? {
-            SignatureAlgorithm::Es256 => EcdsaSk::<E>::import(&wrapped_bytes)
+        let algorithm = SignatureAlgorithm::try_from(array.pop().unwrap())?;
+        Ok((algorithm, wrapped_bytes))
+    }
+
+    /// Imports a private key from its signature algorithm and wrapped bytes.
+    pub fn from_raw(algorithm: SignatureAlgorithm, wrapped_bytes: &[u8]) -> CtapResult<Self> {
+        match algorithm {
+            SignatureAlgorithm::Es256 => EcdsaSk::<E>::import(wrapped_bytes)
                 .map(|k| PrivateKey::Ecdsa(k))
                 .ok_or(Ctap2StatusCode::CTAP2_ERR_INVALID_CBOR),
             #[cfg(feature = "es384")]
-            SignatureAlgorithm::Es384 => Ecdsa384Sk::<E>::import(&wrapped_bytes)
+            SignatureAlgorithm::Es384 => Ecdsa384Sk::<E>::import(wrapped_bytes)
                 .map(Self::Es384)
                 .ok_or(Ctap2StatusCode::CTAP2_ERR_INVALID_CBOR),
             #[cfg(feature = "ed25519")]
-            SignatureAlgorithm::Eddsa => Ed25519Sk::<E>::import(&wrapped_bytes)
+            SignatureAlgorithm::Eddsa => Ed25519Sk::<E>::import(wrapped_bytes)
                 .map(|k| PrivateKey::Ed25519(k))
                 .ok_or(Ctap2StatusCode::CTAP2_ERR_INVALID_CBOR),
             _ => Err(Ctap2StatusCode::CTAP2_ERR_INVALID_CBOR),
         }
+    }
+
+    pub fn from_cbor(cbor_value: cbor::Value) -> CtapResult<Self> {
+        let (algorithm, wrapped_bytes) = Self::parse_cbor(cbor_value)?;
+        Self::from_raw(algorithm, &wrapped_bytes)
     }
 }
 

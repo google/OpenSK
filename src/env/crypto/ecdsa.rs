@@ -15,29 +15,47 @@
 use alloc::vec::Vec;
 
 use opensk::api::crypto::EC_FIELD_SIZE;
+#[cfg(feature = "es384")]
+use opensk::api::crypto::EC_P384_FIELD_SIZE;
 use opensk::api::crypto::ec_signing::Error;
 use opensk::api::crypto::ec_signing::{EcPublicKey, EcSecretKey, EcSignature, Ecdsa};
 use opensk::api::rng::Rng;
-use wasefire::crypto::ecdsa::{P256, Private, Public};
+#[cfg(feature = "es384")]
+use wasefire::crypto::ecdsa::P384;
+use wasefire::crypto::ecdsa::{Curve, P256, Private, Public};
 
 use crate::env::WasefireEnv;
 
-impl Ecdsa for WasefireEnv {
-    type SecretKey = SecretKey;
-    type PublicKey = PublicKey;
-    type Signature = Signature;
+impl Ecdsa<EC_FIELD_SIZE> for WasefireEnv {
+    type SecretKey = SecretKey<P256>;
+    type PublicKey = PublicKey<P256>;
+    type Signature = Signature<EC_FIELD_SIZE>;
 }
 
-pub(crate) struct SecretKey(Private<P256>);
-pub(crate) struct PublicKey(Public<P256>);
-pub(crate) struct Signature {
-    r: [u8; 32],
-    s: [u8; 32],
+#[cfg(feature = "es384")]
+impl Ecdsa<EC_P384_FIELD_SIZE> for WasefireEnv {
+    type SecretKey = SecretKey<P384>;
+    type PublicKey = PublicKey<P384>;
+    type Signature = Signature<EC_P384_FIELD_SIZE>;
 }
 
-impl EcSecretKey for SecretKey {
-    type PublicKey = PublicKey;
-    type Signature = Signature;
+pub(crate) trait CurveExt<const N: usize>: Curve {}
+
+impl CurveExt<EC_FIELD_SIZE> for P256 {}
+
+#[cfg(feature = "es384")]
+impl CurveExt<EC_P384_FIELD_SIZE> for P384 {}
+
+pub(crate) struct SecretKey<C: Curve>(Private<C>);
+pub(crate) struct PublicKey<C: Curve>(Public<C>);
+pub(crate) struct Signature<const N: usize> {
+    r: [u8; N],
+    s: [u8; N],
+}
+
+impl<const N: usize, C: CurveExt<N>> EcSecretKey<N> for SecretKey<C> {
+    type PublicKey = PublicKey<C>;
+    type Signature = Signature<N>;
 
     fn random(_rng: &mut impl Rng) -> Result<Self, Error> {
         // TODO: Use the rng argument.
@@ -50,8 +68,8 @@ impl EcSecretKey for SecretKey {
 
     fn sign(&self, message: &[u8]) -> Result<Self::Signature, Error> {
         let mut signature = Signature {
-            r: [0; 32],
-            s: [0; 32],
+            r: [0; N],
+            s: [0; N],
         };
         self.0
             .sign(message, &mut signature.r, &mut signature.s)
@@ -68,20 +86,23 @@ impl EcSecretKey for SecretKey {
     }
 }
 
-impl EcPublicKey for PublicKey {
-    type Signature = Signature;
+impl<const N: usize, C: CurveExt<N>> EcPublicKey<N> for PublicKey<C> {
+    type Signature = Signature<N>;
 
-    fn to_coordinates(&self, x: &mut [u8; EC_FIELD_SIZE], y: &mut [u8; EC_FIELD_SIZE]) {
+    fn to_coordinates(&self, x: &mut [u8; N], y: &mut [u8; N]) {
         self.0.export(x, y).unwrap();
     }
 }
 
-impl EcSignature for Signature {
+impl<const N: usize> EcSignature for Signature<N> {
     fn to_der(&self) -> Vec<u8> {
+        // Short-form DER lengths require the SEQUENCE payload (<= 2 * (2 + N + 1)) to fit in 7 bits.
+        const { assert!(N <= 60) };
         let r = der_int(&self.r);
         let s = der_int(&self.s);
-        let mut der = Vec::with_capacity(72);
-        der.extend([0x30, (2 + r.len() + 2 + s.len()) as u8]); // seq
+        let len = 2 + r.len() + 2 + s.len();
+        let mut der = Vec::with_capacity(2 + len);
+        der.extend([0x30, len as u8]); // seq
         der.extend([0x02, r.len() as u8]); // int
         der.extend(r);
         der.extend([0x02, s.len() as u8]); // int
@@ -90,7 +111,7 @@ impl EcSignature for Signature {
     }
 }
 
-fn der_int(x: &[u8; 32]) -> Vec<u8> {
+fn der_int(x: &[u8]) -> Vec<u8> {
     let i = x.iter().position(|&x| x != 0).unwrap_or(x.len());
     let mut r = Vec::new();
     if x.get(i).is_none_or(|x| x & 0x80 != 0) {
@@ -107,7 +128,7 @@ mod tests {
     #[test]
     fn der_int_ok() {
         #[track_caller]
-        fn test(x: &[u8; 32], r: &[u8]) {
+        fn test(x: &[u8], r: &[u8]) {
             assert_eq!(der_int(x), r);
         }
         test(&[0; 32], &[0]);
@@ -135,5 +156,28 @@ mod tests {
             b"\xff\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
             b"\0\xff\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
         );
+        test(&[0; 48], &[0]);
+        let mut max48 = [0u8; 48];
+        max48[0] = 0x80;
+        let mut expected48 = Vec::with_capacity(49);
+        expected48.push(0);
+        expected48.extend_from_slice(&max48);
+        test(&max48, &expected48);
+    }
+
+    #[test]
+    fn to_der_p384_max_length() {
+        let sig = Signature {
+            r: [0xff; 48],
+            s: [0x80; 48],
+        };
+        let der = sig.to_der();
+        assert_eq!(der.len(), 104);
+        assert_eq!(der[0], 0x30);
+        assert_eq!(der[1], 102);
+        assert_eq!(&der[2..5], &[0x02, 49, 0x00]);
+        assert_eq!(&der[5..53], &[0xff; 48]);
+        assert_eq!(&der[53..56], &[0x02, 49, 0x00]);
+        assert_eq!(&der[56..104], &[0x80; 48]);
     }
 }

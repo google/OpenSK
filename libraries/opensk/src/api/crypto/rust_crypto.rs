@@ -17,8 +17,8 @@ use crate::api::crypto::hkdf256::Hkdf256;
 use crate::api::crypto::hmac256::Hmac256;
 use crate::api::crypto::sha256::Sha256;
 use crate::api::crypto::{
-    AES_BLOCK_SIZE, AES_KEY_SIZE, Crypto, EC_FIELD_SIZE, HASH_SIZE, HMAC_KEY_SIZE,
-    TRUNCATED_HMAC_SIZE, ec_signing, ecdh,
+    AES_BLOCK_SIZE, AES_KEY_SIZE, Crypto, EC_FIELD_SIZE, EC_P384_FIELD_SIZE, HASH_SIZE,
+    HMAC_KEY_SIZE, TRUNCATED_HMAC_SIZE, ec_signing, ecdh,
 };
 use crate::api::rng::Rng;
 use aes::cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyIvInit};
@@ -52,6 +52,7 @@ thread_local! {
 pub struct SoftwareCrypto;
 pub struct SoftwareEcdh;
 pub struct SoftwareEcdsa;
+pub struct SoftwareEcdsa384;
 #[cfg(feature = "ed25519")]
 pub struct SoftwareEd25519;
 
@@ -60,7 +61,7 @@ impl Crypto for SoftwareCrypto {
     type Ecdh = SoftwareEcdh;
     type Ecdsa = SoftwareEcdsa;
     #[cfg(feature = "es384")]
-    type Ecdsa384 = super::es384::SoftwareEs384;
+    type Ecdsa384 = SoftwareEcdsa384;
     #[cfg(feature = "ed25519")]
     type Ed25519 = SoftwareEd25519;
     type Sha256 = SoftwareSha256;
@@ -197,6 +198,82 @@ pub struct SoftwareEcdsaSignature {
 }
 
 impl ec_signing::EcSignature for SoftwareEcdsaSignature {
+    fn to_der(&self) -> Vec<u8> {
+        self.signature.to_der().to_vec()
+    }
+}
+
+impl ec_signing::Ecdsa<EC_P384_FIELD_SIZE> for SoftwareEcdsa384 {
+    type SecretKey = SoftwareEcdsa384SecretKey;
+    type PublicKey = SoftwareEcdsa384PublicKey;
+    type Signature = SoftwareEcdsa384Signature;
+}
+
+pub struct SoftwareEcdsa384SecretKey {
+    signing_key: p384::ecdsa::SigningKey,
+}
+
+impl ec_signing::EcSecretKey<EC_P384_FIELD_SIZE> for SoftwareEcdsa384SecretKey {
+    type PublicKey = SoftwareEcdsa384PublicKey;
+    type Signature = SoftwareEcdsa384Signature;
+
+    fn random(rng: &mut impl Rng) -> Result<Self, ec_signing::Error> {
+        #[cfg(test)]
+        if FAIL_KEY_GENERATION.get() {
+            return Err(ec_signing::Error);
+        }
+        let signing_key = p384::ecdsa::SigningKey::generate_from_rng(rng);
+        Ok(SoftwareEcdsa384SecretKey { signing_key })
+    }
+
+    fn public_key(&self) -> Self::PublicKey {
+        let verifying_key = p384::ecdsa::VerifyingKey::from(&self.signing_key);
+        SoftwareEcdsa384PublicKey { verifying_key }
+    }
+
+    fn sign(&self, message: &[u8]) -> Result<Self::Signature, ec_signing::Error> {
+        #[cfg(test)]
+        if FAIL_SIGNING.get() {
+            return Err(ec_signing::Error);
+        }
+        // CTAP has appended the client-provided SHA-256 digest. The ES384 signer
+        // hashes the complete message with SHA-384.
+        let signature = self
+            .signing_key
+            .try_sign(message)
+            .map_err(|_| ec_signing::Error)?;
+        Ok(SoftwareEcdsa384Signature { signature })
+    }
+
+    fn export(&self) -> Vec<u8> {
+        self.signing_key.to_bytes().to_vec()
+    }
+
+    fn import(bytes: &[u8]) -> Option<Self> {
+        let signing_key = p384::ecdsa::SigningKey::from_bytes(bytes.try_into().ok()?).ok()?;
+        Some(SoftwareEcdsa384SecretKey { signing_key })
+    }
+}
+
+pub struct SoftwareEcdsa384PublicKey {
+    verifying_key: p384::ecdsa::VerifyingKey,
+}
+
+impl ec_signing::EcPublicKey<EC_P384_FIELD_SIZE> for SoftwareEcdsa384PublicKey {
+    type Signature = SoftwareEcdsa384Signature;
+
+    fn to_coordinates(&self, x: &mut [u8; EC_P384_FIELD_SIZE], y: &mut [u8; EC_P384_FIELD_SIZE]) {
+        let point = self.verifying_key.to_sec1_point(false);
+        x.copy_from_slice(point.x().unwrap());
+        y.copy_from_slice(point.y().unwrap());
+    }
+}
+
+pub struct SoftwareEcdsa384Signature {
+    signature: p384::ecdsa::Signature,
+}
+
+impl ec_signing::EcSignature for SoftwareEcdsa384Signature {
     fn to_der(&self) -> Vec<u8> {
         self.signature.to_der().to_vec()
     }

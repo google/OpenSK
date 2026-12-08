@@ -265,7 +265,7 @@ impl Ctap1Command {
             .wrap_credential(credential_source)
             .map_err(|_| Ctap1StatusCode::SW_INTERNAL_EXCEPTION)?;
         if key_handle.len() > 0xFF {
-            // This is just being defensive with unreachable code.
+            // U2F encodes the key handle length in a single byte.
             return Err(Ctap1StatusCode::SW_INTERNAL_EXCEPTION);
         }
 

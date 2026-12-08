@@ -76,7 +76,7 @@ use crate::api::crypto::sha256::Sha256;
 use crate::api::customization::Customization;
 #[cfg(feature = "fingerprint")]
 use crate::api::fingerprint::Fingerprint;
-use crate::api::key_store::{CredentialSource, KeyStore, MAX_CREDENTIAL_ID_SIZE};
+use crate::api::key_store::{CredentialSource, KeyStore};
 use crate::api::persist::{Attestation, AttestationId, MAX_LARGE_BLOB_ARRAY_SIZE, Persist};
 use crate::api::private_key::PrivateKey;
 use crate::api::rng::Rng;
@@ -1104,11 +1104,9 @@ impl<E: Env> CtapState<E> {
 
         let mut auth_data = self.generate_auth_data(env, &rp_id_hash, flags)?;
         auth_data.extend(env.persist().aaguid()?);
-        // The length is fixed to 0x20 or 0x80 and fits one byte.
-        if credential_id.len() > 0xFF {
-            return Err(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR);
-        }
-        auth_data.extend(vec![0x00, credential_id.len() as u8]);
+        let credential_id_len = u16::try_from(credential_id.len())
+            .map_err(|_| Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
+        auth_data.extend_from_slice(&credential_id_len.to_be_bytes());
         auth_data.extend(&credential_id);
         let public_cose_key = private_key.get_pub_key()?;
         cbor_write(cbor::Value::from(public_cose_key), &mut auth_data)?;
@@ -1533,7 +1531,7 @@ impl<E: Env> CtapState<E> {
                     .customization()
                     .max_credential_count_in_list()
                     .map(|c| c as u64),
-                max_credential_id_length: Some(MAX_CREDENTIAL_ID_SIZE as u64),
+                max_credential_id_length: None,
                 transports: Some(vec![AuthenticatorTransport::Usb]),
                 algorithms: Some(SUPPORTED_CRED_PARAMS.to_vec()),
                 max_serialized_large_blob_array: Some(MAX_LARGE_BLOB_ARRAY_SIZE as u64),
@@ -1753,7 +1751,6 @@ mod test {
             0x05 => env.customization().max_msg_size() as u64,
             0x06 => cbor_array![2, 1],
             0x07 => env.customization().max_credential_count_in_list().map(|c| c as u64),
-            0x08 => MAX_CREDENTIAL_ID_SIZE as u64,
             0x09 => cbor_array!["usb"],
             0x0A => cbor_array_vec!(SUPPORTED_CRED_PARAMS.to_vec()),
             0x0B => MAX_LARGE_BLOB_ARRAY_SIZE as u64,
@@ -2004,6 +2001,260 @@ mod test {
                 &Signature::from_der(&reg.att_stmt.sig).unwrap(),
             )
             .unwrap();
+    }
+
+    #[test]
+    fn large_wrapped_key_non_resident_roundtrip() {
+        use crate::api::crypto::Crypto;
+        use crate::api::crypto::ec_signing::{EcSecretKey, Ecdsa, Error as EcError};
+        #[cfg(feature = "ed25519")]
+        use crate::api::crypto::ec_signing::{Ed25519, EdSecretKey};
+        #[cfg(feature = "es384")]
+        use crate::api::crypto::software_crypto::SoftwareEcdsa384;
+        #[cfg(feature = "ed25519")]
+        use crate::api::crypto::software_crypto::SoftwareEd25519;
+        use crate::api::crypto::software_crypto::{
+            SoftwareAes256, SoftwareEcdh, SoftwareEcdsa, SoftwareHkdf256, SoftwareHmac256,
+            SoftwareSha256,
+        };
+        use crate::api::key_store::{
+            CBOR_CREDENTIAL_ID_V2_VERSION, CBOR_CREDENTIAL_ID_VERSION, Helper,
+        };
+        use crate::api::rng::Rng;
+        #[cfg(feature = "fingerprint")]
+        use crate::env::test::TestFingerprint;
+        use crate::env::test::customization::TestCustomization;
+        use crate::env::test::{TestClock, TestRng, TestUserPresence, TestWrite};
+
+        struct PaddedSecretKey<K, const EXPORT_LEN: usize>(K);
+
+        impl<const N: usize, K: EcSecretKey<N>, const EXPORT_LEN: usize> EcSecretKey<N>
+            for PaddedSecretKey<K, EXPORT_LEN>
+        {
+            type PublicKey = K::PublicKey;
+            type Signature = K::Signature;
+
+            fn random(rng: &mut impl Rng) -> Result<Self, EcError> {
+                K::random(rng).map(Self)
+            }
+
+            fn public_key(&self) -> Self::PublicKey {
+                self.0.public_key()
+            }
+
+            fn sign(&self, message: &[u8]) -> Result<Self::Signature, EcError> {
+                self.0.sign(message)
+            }
+
+            fn export(&self) -> Vec<u8> {
+                let mut bytes = self.0.export();
+                assert!(bytes.len() <= EXPORT_LEN);
+                bytes.resize(EXPORT_LEN, 0);
+                bytes
+            }
+
+            fn import(bytes: &[u8]) -> Option<Self> {
+                if bytes.len() != EXPORT_LEN {
+                    return None;
+                }
+                K::import(&bytes[..N]).map(Self)
+            }
+        }
+
+        struct PaddedEcdsa<E, const EXPORT_LEN: usize>(core::marker::PhantomData<E>);
+
+        impl<const N: usize, E: Ecdsa<N>, const EXPORT_LEN: usize> Ecdsa<N> for PaddedEcdsa<E, EXPORT_LEN> {
+            type SecretKey = PaddedSecretKey<E::SecretKey, EXPORT_LEN>;
+            type PublicKey = E::PublicKey;
+            type Signature = E::Signature;
+        }
+
+        #[cfg(feature = "ed25519")]
+        impl<K: EdSecretKey, const EXPORT_LEN: usize> EdSecretKey for PaddedSecretKey<K, EXPORT_LEN> {
+            type PublicKey = K::PublicKey;
+            type Signature = K::Signature;
+
+            fn random(rng: &mut impl Rng) -> Result<Self, EcError> {
+                K::random(rng).map(Self)
+            }
+
+            fn public_key(&self) -> Self::PublicKey {
+                self.0.public_key()
+            }
+
+            fn sign(&self, message: &[u8]) -> Result<Self::Signature, EcError> {
+                self.0.sign(message)
+            }
+
+            fn export(&self) -> Vec<u8> {
+                let mut bytes = self.0.export();
+                assert!(bytes.len() <= EXPORT_LEN);
+                bytes.resize(EXPORT_LEN, 0);
+                bytes
+            }
+
+            fn import(bytes: &[u8]) -> Option<Self> {
+                if bytes.len() != EXPORT_LEN {
+                    return None;
+                }
+                K::import(&bytes[..64]).map(Self)
+            }
+        }
+
+        #[cfg(feature = "ed25519")]
+        struct PaddedEd25519<E, const EXPORT_LEN: usize>(core::marker::PhantomData<E>);
+
+        #[cfg(feature = "ed25519")]
+        impl<E: Ed25519, const EXPORT_LEN: usize> Ed25519 for PaddedEd25519<E, EXPORT_LEN> {
+            type SecretKey = PaddedSecretKey<E::SecretKey, EXPORT_LEN>;
+            type PublicKey = E::PublicKey;
+            type Signature = E::Signature;
+        }
+
+        struct PaddedCrypto<const EXPORT_LEN: usize>;
+        impl<const EXPORT_LEN: usize> Crypto for PaddedCrypto<EXPORT_LEN> {
+            type Aes256 = SoftwareAes256;
+            type Ecdh = SoftwareEcdh;
+            type Ecdsa = PaddedEcdsa<SoftwareEcdsa, EXPORT_LEN>;
+            #[cfg(feature = "es384")]
+            type Ecdsa384 = PaddedEcdsa<SoftwareEcdsa384, EXPORT_LEN>;
+            #[cfg(feature = "ed25519")]
+            type Ed25519 = PaddedEd25519<SoftwareEd25519, EXPORT_LEN>;
+            type Sha256 = SoftwareSha256;
+            type Hmac256 = SoftwareHmac256;
+            type Hkdf256 = SoftwareHkdf256;
+        }
+
+        #[derive(Default)]
+        struct PaddedEnv<const EXPORT_LEN: usize>(TestEnv);
+        impl<const EXPORT_LEN: usize> Helper for PaddedEnv<EXPORT_LEN> {}
+        impl<const EXPORT_LEN: usize> Env for PaddedEnv<EXPORT_LEN> {
+            type Rng = TestRng;
+            type UserPresence = TestUserPresence;
+            type Persist = TestEnv;
+            type KeyStore = Self;
+            type Write = TestWrite;
+            type Customization = TestCustomization;
+            type HidConnection = TestEnv;
+            type Clock = TestClock;
+            type Crypto = PaddedCrypto<EXPORT_LEN>;
+            #[cfg(feature = "fingerprint")]
+            type Fingerprint = TestFingerprint;
+
+            fn rng(&mut self) -> &mut Self::Rng {
+                self.0.rng()
+            }
+            fn user_presence(&mut self) -> &mut Self::UserPresence {
+                self.0.user_presence()
+            }
+            fn persist(&mut self) -> &mut Self::Persist {
+                self.0.persist()
+            }
+            fn key_store(&mut self) -> &mut Self::KeyStore {
+                self
+            }
+            fn clock(&mut self) -> &mut Self::Clock {
+                self.0.clock()
+            }
+            #[cfg(feature = "fingerprint")]
+            fn fingerprint(&mut self) -> &mut Self::Fingerprint {
+                self.0.fingerprint()
+            }
+            fn write(&mut self) -> Self::Write {
+                self.0.write()
+            }
+            fn customization(&self) -> &Self::Customization {
+                self.0.customization()
+            }
+            fn hid_connection(&mut self) -> &mut Self::HidConnection {
+                self.0.hid_connection()
+            }
+            fn boots_after_soft_reset(&self) -> bool {
+                self.0.boots_after_soft_reset()
+            }
+        }
+
+        fn check_roundtrip<const EXPORT_LEN: usize>(
+            cred_param: PublicKeyCredentialParameter,
+            cred_blob: Option<Vec<u8>>,
+            expected_version: u8,
+        ) {
+            let mut env = PaddedEnv::<EXPORT_LEN>::default();
+            let mut state = CtapState::new(&mut env);
+            let mut make = create_minimal_make_credential_parameters();
+            make.pub_key_cred_params = vec![cred_param.clone()];
+            make.options.rk = false;
+            make.extensions.cred_blob = cred_blob;
+            let ResponseData::AuthenticatorMakeCredential(reg) = state
+                .process_make_credential(&mut env, make, DUMMY_CHANNEL)
+                .unwrap()
+            else {
+                panic!("expected registration")
+            };
+
+            let id_len = u16::from_be_bytes(reg.auth_data[53..55].try_into().unwrap()) as usize;
+            let credential_id = reg.auth_data[55..55 + id_len].to_vec();
+            assert_eq!(credential_id[0], expected_version);
+            if expected_version == CBOR_CREDENTIAL_ID_VERSION {
+                assert_eq!(id_len, CBOR_CREDENTIAL_ID_SIZE);
+            } else {
+                assert!(id_len > 0xFF);
+            }
+
+            // Confirm excludeList detects the credential ID.
+            let mut excluded = create_make_credential_parameters_with_exclude_list(&credential_id);
+            excluded.pub_key_cred_params = vec![cred_param];
+            excluded.options.rk = false;
+            assert_eq!(
+                state.process_make_credential(&mut env, excluded, DUMMY_CHANNEL),
+                Err(Ctap2StatusCode::CTAP2_ERR_CREDENTIAL_EXCLUDED)
+            );
+
+            // Confirm GetAssertion unwraps and signs using the credential ID.
+            let mut get = assertion_parameters();
+            get.allow_list = Some(vec![PublicKeyCredentialDescriptor {
+                key_type: PublicKeyCredentialType::PublicKey,
+                key_id: credential_id,
+                transports: None,
+            }]);
+            let ResponseData::AuthenticatorGetAssertion(assertion) = state
+                .process_get_assertion(&mut env, get, DUMMY_CHANNEL)
+                .unwrap()
+            else {
+                panic!("expected assertion")
+            };
+            assert!(!assertion.signature.is_empty());
+        }
+
+        // OpenTitan P-256 wrapped key (120 bytes): fits in v1 without credBlob, uses v2 with it.
+        check_roundtrip::<120>(ES256_CRED_PARAM, None, CBOR_CREDENTIAL_ID_VERSION);
+        check_roundtrip::<120>(
+            ES256_CRED_PARAM,
+            Some(vec![0xBB; 32]),
+            CBOR_CREDENTIAL_ID_V2_VERSION,
+        );
+        // OpenTitan Ed25519 wrapped key (120 bytes): fits in v1 without credBlob, uses v2 with it.
+        #[cfg(feature = "ed25519")]
+        {
+            check_roundtrip::<120>(EDDSA_CRED_PARAM, None, CBOR_CREDENTIAL_ID_VERSION);
+            check_roundtrip::<120>(
+                EDDSA_CRED_PARAM,
+                Some(vec![0xBB; 32]),
+                CBOR_CREDENTIAL_ID_V2_VERSION,
+            );
+        }
+        // OpenTitan P-384 wrapped key (152 bytes): uses v2 even without credBlob.
+        #[cfg(feature = "es384")]
+        {
+            check_roundtrip::<152>(ES384_CRED_PARAM, None, CBOR_CREDENTIAL_ID_V2_VERSION);
+            check_roundtrip::<152>(
+                ES384_CRED_PARAM,
+                Some(vec![0xBB; 32]),
+                CBOR_CREDENTIAL_ID_V2_VERSION,
+            );
+        }
+        // PQC-sized wrapped key (2048 bytes): unbounded v2.
+        check_roundtrip::<2048>(ES256_CRED_PARAM, None, CBOR_CREDENTIAL_ID_V2_VERSION);
     }
 
     #[test]

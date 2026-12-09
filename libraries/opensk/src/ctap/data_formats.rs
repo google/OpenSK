@@ -14,11 +14,15 @@
 
 use super::status_code::Ctap2StatusCode;
 use crate::api::crypto::EC_FIELD_SIZE;
+#[cfg(feature = "es384")]
+use crate::api::crypto::EC_P384_FIELD_SIZE;
 use crate::api::crypto::ec_signing::EcPublicKey;
 #[cfg(feature = "ed25519")]
 use crate::api::crypto::ec_signing::EdPublicKey;
 use crate::api::crypto::ecdh::PublicKey as _;
 use crate::ctap::status_code::CtapResult;
+#[cfg(feature = "es384")]
+use crate::env::Ecdsa384Pk;
 #[cfg(feature = "ed25519")]
 use crate::env::Ed25519Pk;
 use crate::env::{EcdhPk, EcdsaPk, Env};
@@ -34,6 +38,8 @@ use sk_cbor::{cbor_array_vec, cbor_map_options, destructure_cbor_map};
 
 // Used as the identifier for ECDSA in assertion signatures and COSE.
 pub const ES256_ALGORITHM: i64 = -7;
+#[cfg(feature = "es384")]
+pub const ES384_ALGORITHM: i64 = -35;
 #[cfg(any(test, feature = "ed25519"))]
 pub const EDDSA_ALGORITHM: i64 = -8;
 
@@ -528,6 +534,8 @@ impl From<PackedAttestationStatement> for cbor::Value {
 #[cfg_attr(feature = "fuzz", derive(Arbitrary))]
 pub enum SignatureAlgorithm {
     Es256 = ES256_ALGORITHM as isize,
+    #[cfg(feature = "es384")]
+    Es384 = ES384_ALGORITHM as isize,
     #[cfg(feature = "ed25519")]
     Eddsa = EDDSA_ALGORITHM as isize,
     // This is the default for all numbers not covered above.
@@ -545,6 +553,8 @@ impl From<i64> for SignatureAlgorithm {
     fn from(int: i64) -> Self {
         match int {
             ES256_ALGORITHM => SignatureAlgorithm::Es256,
+            #[cfg(feature = "es384")]
+            ES384_ALGORITHM => SignatureAlgorithm::Es384,
             #[cfg(feature = "ed25519")]
             EDDSA_ALGORITHM => SignatureAlgorithm::Eddsa,
             _ => SignatureAlgorithm::Unknown,
@@ -736,8 +746,8 @@ impl From<PublicKeyCredentialSource> for cbor::Value {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "fuzz", derive(Arbitrary))]
 pub struct CoseKey {
-    x_bytes: [u8; EC_FIELD_SIZE],
-    y_bytes: Option<[u8; EC_FIELD_SIZE]>,
+    x_bytes: Vec<u8>,
+    y_bytes: Option<Vec<u8>>,
     algorithm: i64,
     key_type: i64,
     curve: i64,
@@ -754,6 +764,8 @@ impl CoseKey {
     const OKP_KEY_TYPE: i64 = 1;
     // The parameter behind map key -1.
     const P_256_CURVE: i64 = 1;
+    #[cfg(feature = "es384")]
+    const P_384_CURVE: i64 = 2;
     #[cfg(any(test, feature = "ed25519"))]
     const ED25519_CURVE: i64 = 6;
 
@@ -762,8 +774,8 @@ impl CoseKey {
         let mut y_bytes = [0; EC_FIELD_SIZE];
         pk.to_coordinates(&mut x_bytes, &mut y_bytes);
         CoseKey {
-            x_bytes,
-            y_bytes: Some(y_bytes),
+            x_bytes: x_bytes.to_vec(),
+            y_bytes: Some(y_bytes.to_vec()),
             algorithm: CoseKey::ECDH_ALGORITHM,
             key_type: CoseKey::EC2_KEY_TYPE,
             curve: CoseKey::P_256_CURVE,
@@ -771,15 +783,24 @@ impl CoseKey {
     }
 
     pub fn from_ecdsa_public_key<E: Env>(pk: EcdsaPk<E>) -> Self {
-        let mut x_bytes = [0; EC_FIELD_SIZE];
-        let mut y_bytes = [0; EC_FIELD_SIZE];
+        Self::from_ecdsa_key(pk, ES256_ALGORITHM, Self::P_256_CURVE)
+    }
+
+    #[cfg(feature = "es384")]
+    pub fn from_es384_public_key<E: Env>(pk: Ecdsa384Pk<E>) -> Self {
+        Self::from_ecdsa_key(pk, ES384_ALGORITHM, Self::P_384_CURVE)
+    }
+
+    fn from_ecdsa_key<const N: usize>(pk: impl EcPublicKey<N>, algorithm: i64, curve: i64) -> Self {
+        let mut x_bytes = [0; N];
+        let mut y_bytes = [0; N];
         pk.to_coordinates(&mut x_bytes, &mut y_bytes);
-        CoseKey {
-            x_bytes,
-            y_bytes: Some(y_bytes),
-            algorithm: ES256_ALGORITHM,
-            key_type: CoseKey::EC2_KEY_TYPE,
-            curve: CoseKey::P_256_CURVE,
+        Self {
+            x_bytes: x_bytes.to_vec(),
+            y_bytes: Some(y_bytes.to_vec()),
+            algorithm,
+            key_type: Self::EC2_KEY_TYPE,
+            curve,
         }
     }
 
@@ -788,7 +809,7 @@ impl CoseKey {
         let mut x_bytes = [0; EC_FIELD_SIZE];
         pk.to_slice(&mut x_bytes);
         CoseKey {
-            x_bytes,
+            x_bytes: x_bytes.to_vec(),
             y_bytes: None,
             algorithm: EDDSA_ALGORITHM,
             key_type: CoseKey::OKP_KEY_TYPE,
@@ -817,8 +838,10 @@ impl CoseKey {
             return Err(Ctap2StatusCode::CTAP2_ERR_UNSUPPORTED_ALGORITHM);
         }
         let y_bytes = y_bytes.ok_or(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER)?;
-        EcdhPk::<E>::from_coordinates(&x_bytes, &y_bytes)
-            .ok_or(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER)
+        let invalid = Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER;
+        let x = x_bytes.as_slice().try_into().map_err(|_| invalid)?;
+        let y = y_bytes.as_slice().try_into().map_err(|_| invalid)?;
+        EcdhPk::<E>::from_coordinates(x, y).ok_or(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER)
     }
 
     #[cfg(test)]
@@ -834,8 +857,8 @@ impl CoseKey {
             0x05, 0x60, 0xA0, 0xBC,
         ];
         CoseKey {
-            x_bytes,
-            y_bytes: Some(y_bytes),
+            x_bytes: x_bytes.to_vec(),
+            y_bytes: Some(y_bytes.to_vec()),
             algorithm: CoseKey::ECDH_ALGORITHM,
             key_type: CoseKey::EC2_KEY_TYPE,
             curve: CoseKey::P_256_CURVE,
@@ -860,45 +883,33 @@ impl TryFrom<cbor::Value> for CoseKey {
         }
 
         let x_bytes = extract_byte_string(ok_or_missing(x_bytes)?)?;
-        let x_bytes = <[u8; EC_FIELD_SIZE]>::try_from(x_bytes)
-            .map_err(|_| Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER)?;
         let y_bytes = y_bytes.map(extract_byte_string).transpose()?;
-        let y_bytes = y_bytes
-            .map(<[u8; EC_FIELD_SIZE]>::try_from)
-            .transpose()
-            .map_err(|_| Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER)?;
         let algorithm = extract_integer(ok_or_missing(algorithm)?)?;
         let key_type = extract_integer(ok_or_missing(key_type)?)?;
         let curve = extract_integer(ok_or_missing(curve)?)?;
-
-        if algorithm == CoseKey::ECDH_ALGORITHM || algorithm == ES256_ALGORITHM {
-            if key_type != CoseKey::EC2_KEY_TYPE {
-                return Err(Ctap2StatusCode::CTAP2_ERR_UNSUPPORTED_ALGORITHM);
+        let coordinate_size = match (algorithm, key_type, curve) {
+            (Self::ECDH_ALGORITHM | ES256_ALGORITHM, Self::EC2_KEY_TYPE, Self::P_256_CURVE) => {
+                EC_FIELD_SIZE
             }
-            if curve != CoseKey::P_256_CURVE {
-                return Err(Ctap2StatusCode::CTAP2_ERR_UNSUPPORTED_ALGORITHM);
-            }
-            if y_bytes.is_none() {
-                return Err(Ctap2StatusCode::CTAP2_ERR_MISSING_PARAMETER);
-            }
-        } else {
+            #[cfg(feature = "es384")]
+            (ES384_ALGORITHM, Self::EC2_KEY_TYPE, Self::P_384_CURVE) => EC_P384_FIELD_SIZE,
             #[cfg(feature = "ed25519")]
-            if algorithm == EDDSA_ALGORITHM {
-                if key_type != CoseKey::OKP_KEY_TYPE {
-                    return Err(Ctap2StatusCode::CTAP2_ERR_UNSUPPORTED_ALGORITHM);
-                }
-                if curve != CoseKey::ED25519_CURVE {
-                    return Err(Ctap2StatusCode::CTAP2_ERR_UNSUPPORTED_ALGORITHM);
-                }
-                if y_bytes.is_some() {
-                    return Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER);
-                }
-            } else {
-                return Err(Ctap2StatusCode::CTAP2_ERR_UNSUPPORTED_ALGORITHM);
-            }
-            #[cfg(not(feature = "ed25519"))]
-            return Err(Ctap2StatusCode::CTAP2_ERR_UNSUPPORTED_ALGORITHM);
+            (EDDSA_ALGORITHM, Self::OKP_KEY_TYPE, Self::ED25519_CURVE) => EC_FIELD_SIZE,
+            _ => return Err(Ctap2StatusCode::CTAP2_ERR_UNSUPPORTED_ALGORITHM),
         };
+        if x_bytes.len() != coordinate_size
+            || y_bytes.as_ref().is_some_and(|y| y.len() != coordinate_size)
+        {
+            return Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER);
+        }
+        match (key_type, &y_bytes) {
+            (Self::EC2_KEY_TYPE, None) => return Err(Ctap2StatusCode::CTAP2_ERR_MISSING_PARAMETER),
+            #[cfg(feature = "ed25519")]
+            (Self::OKP_KEY_TYPE, Some(_)) => {
+                return Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER);
+            }
+            _ => (),
+        }
 
         Ok(CoseKey {
             x_bytes,
@@ -925,7 +936,7 @@ impl From<CoseKey> for cbor::Value {
             3 => algorithm,
             -1 => curve,
             -2 => x_bytes,
-            -3 => y_bytes.map(Vec::from),
+            -3 => y_bytes,
         }
     }
 }
@@ -1222,6 +1233,8 @@ mod test {
     use crate::api::crypto::ec_signing::EdSecretKey;
     use crate::api::private_key::PrivateKey;
     use crate::api::rng::Rng;
+    #[cfg(feature = "es384")]
+    use crate::env::Ecdsa384Sk;
     #[cfg(feature = "ed25519")]
     use crate::env::Ed25519Sk;
     use crate::env::test::TestEnv;
@@ -1954,6 +1967,42 @@ mod test {
     }
 
     #[test]
+    #[cfg(feature = "es384")]
+    fn es384_cose_coordinates() {
+        let key = |curve: i64, x_size, y_size| {
+            cbor_map! {
+                1 => 2, 3 => -35, -1 => curve, -2 => vec![0u8; x_size], -3 => vec![0u8; y_size],
+            }
+        };
+        let encoded = key(2, EC_P384_FIELD_SIZE, EC_P384_FIELD_SIZE);
+        let parsed = CoseKey::try_from(encoded.clone()).unwrap();
+        assert_eq!(cbor::Value::from(parsed.clone()), encoded);
+        assert_eq!(
+            parsed.try_into_ecdh_public_key::<TestEnv>().err(),
+            Some(Ctap2StatusCode::CTAP2_ERR_UNSUPPORTED_ALGORITHM)
+        );
+        assert_eq!(
+            CoseKey::try_from(key(1, EC_P384_FIELD_SIZE, EC_P384_FIELD_SIZE)),
+            Err(Ctap2StatusCode::CTAP2_ERR_UNSUPPORTED_ALGORITHM)
+        );
+        assert_eq!(
+            CoseKey::try_from(key(2, EC_FIELD_SIZE, EC_P384_FIELD_SIZE)),
+            Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER)
+        );
+        assert_eq!(
+            CoseKey::try_from(key(2, EC_P384_FIELD_SIZE, EC_P384_FIELD_SIZE - 1)),
+            Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER)
+        );
+        let missing_y = cbor_map! {
+            1 => 2, 3 => -35, -1 => 2, -2 => vec![0u8; EC_P384_FIELD_SIZE],
+        };
+        assert_eq!(
+            CoseKey::try_from(missing_y),
+            Err(Ctap2StatusCode::CTAP2_ERR_MISSING_PARAMETER)
+        );
+    }
+
+    #[test]
     fn test_cose_key_unknown_algorithm() {
         let cbor_value = cbor_map! {
             1 => CoseKey::EC2_KEY_TYPE,
@@ -2054,8 +2103,23 @@ mod test {
         ecdsa_pk.to_coordinates(&mut x_bytes, &mut y_bytes);
         let cose_key = CoseKey::from_ecdsa_public_key::<TestEnv>(ecdsa_pk);
         assert_eq!(cose_key.x_bytes, x_bytes);
-        assert_eq!(cose_key.y_bytes, Some(y_bytes));
+        assert_eq!(cose_key.y_bytes.as_deref(), Some(y_bytes.as_slice()));
         assert_eq!(cose_key.algorithm, ES256_ALGORITHM);
+    }
+
+    #[test]
+    #[cfg(feature = "es384")]
+    fn test_from_cose_key_es384() {
+        let mut env = TestEnv::default();
+        let es384_sk = Ecdsa384Sk::<TestEnv>::random(env.rng()).unwrap();
+        let es384_pk = es384_sk.public_key();
+        let mut x_bytes = [0u8; EC_P384_FIELD_SIZE];
+        let mut y_bytes = [0u8; EC_P384_FIELD_SIZE];
+        es384_pk.to_coordinates(&mut x_bytes, &mut y_bytes);
+        let cose_key = CoseKey::from_es384_public_key::<TestEnv>(es384_pk);
+        assert_eq!(cose_key.x_bytes, x_bytes);
+        assert_eq!(cose_key.y_bytes.as_deref(), Some(y_bytes.as_slice()));
+        assert_eq!(cose_key.algorithm, ES384_ALGORITHM);
     }
 
     #[test]

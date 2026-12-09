@@ -19,7 +19,7 @@ export RUSTFLAGS="-D warnings"
 
 ./fuzzing_setup.sh
 
-MOST_FEATURES=config-command,ctap1,debug,ed25519,fingerprint
+MOST_FEATURES=config-command,ctap1,debug,ed25519,es384,fingerprint
 
 echo "Checking that OpenSK builds properly..."
 cargo check --lib --target=thumbv7em-none-eabi
@@ -27,6 +27,7 @@ cargo check --lib --target=thumbv7em-none-eabi --features=config-command
 cargo check --lib --target=thumbv7em-none-eabi --features=ctap1
 cargo check --lib --target=thumbv7em-none-eabi --features=debug
 cargo check --lib --target=thumbv7em-none-eabi --features=ed25519
+cargo check --lib --target=thumbv7em-none-eabi --features=es384
 cargo check --lib --target=thumbv7em-none-eabi --features=fingerprint
 cargo check --lib --target=thumbv7em-none-eabi --features=led-1
 cargo check --lib --target=thumbv7em-none-eabi --features="$MOST_FEATURES"
@@ -38,7 +39,7 @@ echo "Checking fuzz targets..."
 (cd libraries/cbor && cargo fuzz check)
 
 echo "Checking that CTAP2 builds and links properly..."
-cargo build --release --target=thumbv7em-none-eabi --features=config-command,ctap1
+cargo build --release --target=thumbv7em-none-eabi --features=config-command,ctap1,es384
 
 echo "Checking Rust formatting..."
 cargo fmt -- --check
@@ -68,6 +69,7 @@ cd ../..
 
 echo "Running other unit tests..."
 cargo test --lib --features=test
+cargo test --lib --features=test,"$MOST_FEATURES"
 cargo test --manifest-path=libraries/cbor/Cargo.toml
 
 cargo audit

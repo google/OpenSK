@@ -15,7 +15,7 @@
 
 set -e
 
-FEATURES="ctap1,config-command"
+FEATURES="ctap1,config-command,es384"
 
 usage() {
   echo "Usage: $0 [options] <target>"
@@ -85,6 +85,9 @@ SOFTWARE_CRYPTO_FEATURES="software-crypto-aes256-cbc"
 SOFTWARE_CRYPTO_FEATURES+=",software-crypto-hmac-sha256"
 SOFTWARE_CRYPTO_FEATURES+=",software-crypto-p256-ecdh"
 SOFTWARE_CRYPTO_FEATURES+=",software-crypto-p256-ecdsa"
+if [[ ",$FEATURES," == *",es384,"* ]]; then
+  SOFTWARE_CRYPTO_FEATURES+=",software-crypto-p384-ecdsa"
+fi
 
 case $TARGET in
   host)

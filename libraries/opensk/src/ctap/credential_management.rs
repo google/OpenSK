@@ -772,6 +772,18 @@ mod test {
     }
 
     #[test]
+    #[cfg(feature = "es384")]
+    fn enumerate_es384_credential_public_key() {
+        use crate::ctap::data_formats::SignatureAlgorithm;
+        let mut env = TestEnv::default();
+        let mut credential = create_credential_source(&mut env);
+        let key = PrivateKey::new(&mut env, SignatureAlgorithm::Es384).unwrap();
+        credential.wrapped_private_key = key.to_cbor();
+        let response = enumerate_credentials_response(&mut env, credential, Some(1)).unwrap();
+        assert_eq!(response.public_key, Some(key.get_pub_key().unwrap()));
+    }
+
+    #[test]
     fn test_process_delete_credential() {
         let mut env = TestEnv::default();
         let key_agreement_key = EcdhSk::<TestEnv>::random(env.rng());

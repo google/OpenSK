@@ -33,7 +33,7 @@ jobs:
       - name: Install grcov
         run: if [[ ! -e ~/.cargo/bin/grcov ]]; then cargo +stable install grcov; fi
       - name: Run tests with coverage
-        run: cargo +nightly test --manifest-path libraries/opensk/Cargo.toml --features "std,ctap1,vendor_hid,software_crypto_ed25519,fingerprint" --no-fail-fast
+        run: cargo +nightly test --manifest-path libraries/opensk/Cargo.toml --features "std,ctap1,es384,vendor_hid,software_crypto_ed25519,fingerprint" --no-fail-fast
         env:
           RUSTFLAGS: "-Cinstrument-coverage"
           LLVM_PROFILE_FILE: "opensk-%p-%m.profraw"

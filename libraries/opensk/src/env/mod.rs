@@ -15,6 +15,8 @@
 use crate::api::clock::Clock;
 use crate::api::connection::HidConnection;
 use crate::api::crypto::Crypto;
+#[cfg(feature = "es384")]
+use crate::api::crypto::EC_P384_FIELD_SIZE;
 use crate::api::crypto::ec_signing::Ecdsa;
 #[cfg(feature = "ed25519")]
 use crate::api::crypto::ec_signing::Ed25519;
@@ -38,6 +40,15 @@ pub type EcdhPk<E> = <<<E as Env>::Crypto as Crypto>::Ecdh as Ecdh>::PublicKey;
 pub type EcdsaSk<E> = <<<E as Env>::Crypto as Crypto>::Ecdsa as Ecdsa>::SecretKey;
 pub type EcdsaPk<E> = <<<E as Env>::Crypto as Crypto>::Ecdsa as Ecdsa>::PublicKey;
 pub type EcdsaSignature<E> = <<<E as Env>::Crypto as Crypto>::Ecdsa as Ecdsa>::Signature;
+#[cfg(feature = "es384")]
+pub type Ecdsa384Sk<E> =
+    <<<E as Env>::Crypto as Crypto>::Ecdsa384 as Ecdsa<EC_P384_FIELD_SIZE>>::SecretKey;
+#[cfg(feature = "es384")]
+pub type Ecdsa384Pk<E> =
+    <<<E as Env>::Crypto as Crypto>::Ecdsa384 as Ecdsa<EC_P384_FIELD_SIZE>>::PublicKey;
+#[cfg(feature = "es384")]
+pub type Ecdsa384Signature<E> =
+    <<<E as Env>::Crypto as Crypto>::Ecdsa384 as Ecdsa<EC_P384_FIELD_SIZE>>::Signature;
 #[cfg(feature = "ed25519")]
 pub type Ed25519Sk<E> = <<<E as Env>::Crypto as Crypto>::Ed25519 as Ed25519>::SecretKey;
 #[cfg(feature = "ed25519")]

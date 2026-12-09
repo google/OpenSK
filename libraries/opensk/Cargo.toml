@@ -35,16 +35,23 @@ default-features = false
 features = ["alloc", "ecdh", "ecdsa"]
 optional = true
 
+[dependencies.p384]
+version = "0.14.0"
+default-features = false
+features = ["ecdsa"]
+optional = true
+
 [features]
-default = ["config_command", "ctap1"]
+default = ["config_command", "ctap1", "es384"]
 config_command = []
 debug_ctap = []
 std = ["wasefire-store/std", "rand?/std_rng", "software_crypto"]
 ctap1 = []
 vendor_hid = []
 fuzz = ["arbitrary", "std"]
-software_crypto = ["rand", "sha2", "hmac", "hkdf", "aes", "cbc", "p256"]
+software_crypto = ["rand", "sha2", "hmac", "hkdf", "aes", "cbc", "p256", "p384"]
 ed25519 = []
+es384 = []
 software_crypto_ed25519 = ["software_crypto", "ed25519", "ed25519-compact"]
 fingerprint = []
 

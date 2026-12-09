@@ -8,21 +8,20 @@ jobs:
       contents: read
     steps:
       # Setup
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.13"
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
         with:
           enable-cache: true
-      - uses: actions-rs/cargo@v1
-        with:
-          command: install
-          args: cargo-bloat
+      - name: Install cargo-bloat
+        run: cargo install cargo-bloat
 
       # First run: PR
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: true
+          persist-credentials: false
       - name: Set up OpenSK
         run: ./setup.sh
       - name: Run bloat on the PR
@@ -30,11 +29,12 @@ jobs:
         run: cargo xtask --release --native applet rust ../.. --opt-level=z --features=ctap1,config-command runner nordic --opt-level=z --features=usb-ctap --features=software-crypto-aes256-cbc,software-crypto-hmac-sha256 --features=software-crypto-p256-ecdh,software-crypto-p256-ecdsa --measure-bloat >> "$GITHUB_WORKSPACE/.github/workflows/bloat_output_new.txt"
 
       # Second run: HEAD
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: true
           ref: ${{ github.base_ref }}
           path: OpenSK_base
+          persist-credentials: false
       - name: Set up OpenSK
         working-directory: ./OpenSK_base
         run: ./setup.sh

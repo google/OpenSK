@@ -46,7 +46,26 @@ thread_local! {
     pub(crate) static FAIL_DIFFIE_HELLMAN: Cell<bool> = const { Cell::new(false) };
     pub(crate) static FAIL_KEY_GENERATION: Cell<bool> = const { Cell::new(false) };
     pub(crate) static FAIL_SIGNING: Cell<bool> = const { Cell::new(false) };
+    pub(crate) static WRAPPED_KEY_LEN: Cell<Option<usize>> = const { Cell::new(None) };
     static BUSY_GUARD: RefCell<Option<MutexGuard<'static, ()>>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn pad_exported_key(mut bytes: Vec<u8>) -> Vec<u8> {
+    if let Some(len) = WRAPPED_KEY_LEN.get() {
+        assert!(bytes.len() <= len);
+        bytes.resize(len, 0);
+    }
+    bytes
+}
+
+#[cfg(test)]
+fn unpad_imported_key(bytes: &[u8], raw_len: usize) -> Option<&[u8]> {
+    match WRAPPED_KEY_LEN.get() {
+        Some(len) if bytes.len() == len => bytes.get(..raw_len),
+        Some(_) => None,
+        None => Some(bytes),
+    }
 }
 
 pub struct SoftwareCrypto;
@@ -170,10 +189,15 @@ impl ec_signing::EcSecretKey for SoftwareEcdsaSecretKey {
     }
 
     fn export(&self) -> Vec<u8> {
-        self.signing_key.to_bytes().to_vec()
+        let bytes = self.signing_key.to_bytes().to_vec();
+        #[cfg(test)]
+        let bytes = pad_exported_key(bytes);
+        bytes
     }
 
     fn import(bytes: &[u8]) -> Option<Self> {
+        #[cfg(test)]
+        let bytes = unpad_imported_key(bytes, EC_FIELD_SIZE)?;
         let signing_key = p256::ecdsa::SigningKey::from_slice(bytes).ok()?;
         Some(SoftwareEcdsaSecretKey { signing_key })
     }
@@ -246,10 +270,15 @@ impl ec_signing::EcSecretKey<EC_P384_FIELD_SIZE> for SoftwareEcdsa384SecretKey {
     }
 
     fn export(&self) -> Vec<u8> {
-        self.signing_key.to_bytes().to_vec()
+        let bytes = self.signing_key.to_bytes().to_vec();
+        #[cfg(test)]
+        let bytes = pad_exported_key(bytes);
+        bytes
     }
 
     fn import(bytes: &[u8]) -> Option<Self> {
+        #[cfg(test)]
+        let bytes = unpad_imported_key(bytes, EC_P384_FIELD_SIZE)?;
         let signing_key = p384::ecdsa::SigningKey::from_bytes(bytes.try_into().ok()?).ok()?;
         Some(SoftwareEcdsa384SecretKey { signing_key })
     }
@@ -324,10 +353,15 @@ impl ec_signing::EdSecretKey for SoftwareEd25519SecretKey {
     }
 
     fn export(&self) -> Vec<u8> {
-        self.signing_key[..].to_vec()
+        let bytes = self.signing_key[..].to_vec();
+        #[cfg(test)]
+        let bytes = pad_exported_key(bytes);
+        bytes
     }
 
     fn import(bytes: &[u8]) -> Option<Self> {
+        #[cfg(test)]
+        let bytes = unpad_imported_key(bytes, ed25519_compact::SecretKey::BYTES)?;
         let signing_key = ed25519_compact::SecretKey::from_slice(bytes).ok()?;
         Some(SoftwareEd25519SecretKey { signing_key })
     }

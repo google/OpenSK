@@ -12,24 +12,35 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use opensk::api::fingerprint::{
-    Ctap2EnrollFeedback, Fingerprint, FingerprintCheckError, FingerprintKind,
+    Ctap2EnrollFeedback, Fingerprint, FingerprintCheckError, FingerprintKind, helper,
 };
+use opensk::ctap::fingerprint::TemplateInfo;
 use opensk::ctap::status_code::{Ctap2StatusCode, CtapResult};
 use wasefire::error::{Code, Space};
 use wasefire::fingerprint::matcher::{
-    Enroll, EnrollProgress, Identify, IdentifyResult, delete_template,
+    Enroll, EnrollProgress, Identify, IdentifyResult, delete_template, list_templates,
 };
 use wasefire::timer::Timeout;
 use wasefire::{Error, scheduling};
 
+use crate::env::persist::Store;
+
 pub(crate) fn init() -> Impl {
-    Impl(State::Idle)
+    Impl {
+        state: State::Idle,
+        store: Store,
+    }
 }
 
-pub(crate) struct Impl(State);
+pub(crate) struct Impl {
+    state: State,
+    /// The enrollments, i.e. the template IDs and friendly names of the enrolled fingers.
+    store: Store,
+}
 
 #[derive(Default)]
 enum State {
@@ -50,21 +61,21 @@ struct IdentifyState {
 
 impl Impl {
     fn ensure_idle(&self) -> CtapResult<()> {
-        match self.0 {
+        match self.state {
             State::Idle => Ok(()),
             _ => Err(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR),
         }
     }
 
     fn take_enroll(&mut self) -> Option<EnrollState> {
-        wasefire_common::take_if(&mut self.0, |x| match x {
+        wasefire_common::take_if(&mut self.state, |x| match x {
             State::Enroll(x) => Ok(x),
             x => Err(x),
         })
     }
 
     fn take_identify(&mut self) -> Option<IdentifyState> {
-        wasefire_common::take_if(&mut self.0, |x| match x {
+        wasefire_common::take_if(&mut self.state, |x| match x {
             State::Identify(x) => Ok(x),
             x => Err(x),
         })
@@ -72,13 +83,34 @@ impl Impl {
 }
 
 impl Fingerprint for Impl {
+    fn init(&mut self) -> CtapResult<()> {
+        // The sensor can hold a template that was never enrolled, for example when the
+        // authenticator loses power after the last enrollment sample, or when the enrollment is
+        // cancelled after the sensor finished it. Such a template is not listed by
+        // enumerateEnrollments and removeEnrollment can't delete it, so delete it here.
+        for template in list_templates().map_err(convert)?.iter() {
+            if !helper::is_template_enrolled(&mut self.store, template)? {
+                delete_template(Some(template)).map_err(convert)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn list_enrollments(&mut self) -> CtapResult<Vec<TemplateInfo>> {
+        helper::list_templates(&mut self.store)
+    }
+
+    fn set_friendly_name(&mut self, template_id: &[u8], friendly_name: String) -> CtapResult<()> {
+        helper::set_friendly_name(&mut self.store, template_id, friendly_name)
+    }
+
     fn prepare_enrollment(&mut self) -> CtapResult<()> {
         self.ensure_idle()?;
         let state = EnrollState {
             enroll: Enroll::new().map_err(convert)?,
             detected: 0,
         };
-        self.0 = State::Enroll(state);
+        self.state = State::Enroll(state);
         Ok(())
     }
 
@@ -86,7 +118,7 @@ impl Fingerprint for Impl {
         &mut self,
         timeout_ms: Option<usize>,
     ) -> CtapResult<(Ctap2EnrollFeedback, usize, Option<Vec<u8>>)> {
-        let State::Enroll(state) = &mut self.0 else {
+        let State::Enroll(state) = &mut self.state else {
             return Err(Ctap2StatusCode::CTAP2_ERR_NO_OPERATIONS);
         };
         let timeout = timeout_ms.map(Timeout::new_ms);
@@ -100,8 +132,14 @@ impl Fingerprint for Impl {
                 let state = self
                     .take_enroll()
                     .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
-                let template_id = state.enroll.result().map_err(convert)?;
-                Ok((Ctap2EnrollFeedback::FpGood, 0, Some(template_id.into_vec())))
+                let template_id = state.enroll.result().map_err(convert)?.into_vec();
+                // The sensor holds the template now. If we can't store the enrollment, delete
+                // the template, or it stays behind without being enrolled.
+                if let Err(error) = helper::insert_template(&mut self.store, template_id.clone()) {
+                    delete_template(Some(&template_id)).map_err(convert)?;
+                    return Err(error);
+                }
+                Ok((Ctap2EnrollFeedback::FpGood, 0, Some(template_id)))
             }
             Some(EnrollProgress {
                 detected,
@@ -126,6 +164,9 @@ impl Fingerprint for Impl {
     }
 
     fn remove_enrollment(&mut self, template_id: &[u8]) -> CtapResult<()> {
+        // Removing the enrollment first is enough to stop the finger from passing user
+        // verification, even if deleting the template fails.
+        helper::remove_template(&mut self.store, template_id)?;
         delete_template(Some(template_id)).map_err(convert)
     }
 
@@ -134,12 +175,12 @@ impl Fingerprint for Impl {
         let state = IdentifyState {
             identify: Identify::new(None).map_err(convert)?,
         };
-        self.0 = State::Identify(state);
+        self.state = State::Identify(state);
         Ok(())
     }
 
     fn check_fingerprint(&mut self, timeout_ms: usize) -> Result<(), FingerprintCheckError> {
-        let State::Identify(state) = &mut self.0 else {
+        let State::Identify(state) = &mut self.state else {
             return Err(FingerprintCheckError::Other);
         };
         let timeout = Timeout::new_ms(timeout_ms);
@@ -152,7 +193,15 @@ impl Fingerprint for Impl {
                 .map_err(|_| FingerprintCheckError::Other)?
             {
                 IdentifyResult::NoMatch => Err(FingerprintCheckError::NoMatch),
-                IdentifyResult::Match { .. } => Ok(()),
+                // The sensor matches against all its templates, so we check that the matched
+                // one is enrolled.
+                IdentifyResult::Match { template } => {
+                    match helper::is_template_enrolled(&mut self.store, &template) {
+                        Ok(true) => Ok(()),
+                        Ok(false) => Err(FingerprintCheckError::NoMatch),
+                        Err(_) => Err(FingerprintCheckError::Other),
+                    }
+                }
             }
         } else {
             Err(FingerprintCheckError::Timeout)

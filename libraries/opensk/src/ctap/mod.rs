@@ -76,7 +76,7 @@ use crate::api::crypto::sha256::Sha256;
 use crate::api::customization::Customization;
 #[cfg(feature = "fingerprint")]
 use crate::api::fingerprint::Fingerprint;
-use crate::api::key_store::{CredentialSource, KeyStore, MAX_CREDENTIAL_ID_SIZE};
+use crate::api::key_store::{CredentialSource, KeyStore};
 use crate::api::persist::{Attestation, AttestationId, MAX_LARGE_BLOB_ARRAY_SIZE, Persist};
 use crate::api::private_key::PrivateKey;
 use crate::api::rng::Rng;
@@ -1104,11 +1104,9 @@ impl<E: Env> CtapState<E> {
 
         let mut auth_data = self.generate_auth_data(env, &rp_id_hash, flags)?;
         auth_data.extend(env.persist().aaguid()?);
-        // The length is fixed to 0x20 or 0x80 and fits one byte.
-        if credential_id.len() > 0xFF {
-            return Err(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR);
-        }
-        auth_data.extend(vec![0x00, credential_id.len() as u8]);
+        let credential_id_len = u16::try_from(credential_id.len())
+            .map_err(|_| Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
+        auth_data.extend_from_slice(&credential_id_len.to_be_bytes());
         auth_data.extend(&credential_id);
         let public_cose_key = private_key.get_pub_key()?;
         cbor_write(cbor::Value::from(public_cose_key), &mut auth_data)?;
@@ -1533,7 +1531,7 @@ impl<E: Env> CtapState<E> {
                     .customization()
                     .max_credential_count_in_list()
                     .map(|c| c as u64),
-                max_credential_id_length: Some(MAX_CREDENTIAL_ID_SIZE as u64),
+                max_credential_id_length: None,
                 transports: Some(vec![AuthenticatorTransport::Usb]),
                 algorithms: Some(SUPPORTED_CRED_PARAMS.to_vec()),
                 max_serialized_large_blob_array: Some(MAX_LARGE_BLOB_ARRAY_SIZE as u64),
@@ -1645,7 +1643,9 @@ mod test {
     use crate::api::crypto::ecdh::SecretKey as _;
     #[cfg(feature = "config_command")]
     use crate::api::customization;
-    use crate::api::key_store::CBOR_CREDENTIAL_ID_SIZE;
+    use crate::api::key_store::{
+        CBOR_CREDENTIAL_ID_SIZE, CBOR_CREDENTIAL_ID_V2_VERSION, CBOR_CREDENTIAL_ID_VERSION,
+    };
     use crate::ctap::command::AuthenticatorLargeBlobsParameters;
     use crate::env::EcdhSk;
     use crate::env::test::TestEnv;
@@ -1753,7 +1753,6 @@ mod test {
             0x05 => env.customization().max_msg_size() as u64,
             0x06 => cbor_array![2, 1],
             0x07 => env.customization().max_credential_count_in_list().map(|c| c as u64),
-            0x08 => MAX_CREDENTIAL_ID_SIZE as u64,
             0x09 => cbor_array!["usb"],
             0x0A => cbor_array_vec!(SUPPORTED_CRED_PARAMS.to_vec()),
             0x0B => MAX_LARGE_BLOB_ARRAY_SIZE as u64,
@@ -2004,6 +2003,105 @@ mod test {
                 &Signature::from_der(&reg.att_stmt.sig).unwrap(),
             )
             .unwrap();
+    }
+
+    fn check_non_resident_roundtrip(
+        wrapped_key_len: usize,
+        cred_param: PublicKeyCredentialParameter,
+        cred_blob: Option<Vec<u8>>,
+        expected_version: u8,
+    ) {
+        let mut env = TestEnv::default();
+        env.set_wrapped_key_len(Some(wrapped_key_len));
+        let mut state = CtapState::new(&mut env);
+        let mut make = create_minimal_make_credential_parameters();
+        make.pub_key_cred_params = vec![cred_param.clone()];
+        make.options.rk = false;
+        make.extensions.cred_blob = cred_blob;
+        let ResponseData::AuthenticatorMakeCredential(reg) = state
+            .process_make_credential(&mut env, make, DUMMY_CHANNEL)
+            .unwrap()
+        else {
+            panic!("expected registration")
+        };
+
+        let id_len = u16::from_be_bytes(reg.auth_data[53..55].try_into().unwrap()) as usize;
+        let credential_id = reg.auth_data[55..55 + id_len].to_vec();
+        assert_eq!(credential_id[0], expected_version);
+        if expected_version == CBOR_CREDENTIAL_ID_VERSION {
+            assert_eq!(id_len, CBOR_CREDENTIAL_ID_SIZE);
+        } else {
+            assert!(id_len > 0xFF);
+        }
+
+        // Confirm excludeList detects the credential ID.
+        let mut excluded = create_make_credential_parameters_with_exclude_list(&credential_id);
+        excluded.pub_key_cred_params = vec![cred_param];
+        excluded.options.rk = false;
+        assert_eq!(
+            state.process_make_credential(&mut env, excluded, DUMMY_CHANNEL),
+            Err(Ctap2StatusCode::CTAP2_ERR_CREDENTIAL_EXCLUDED)
+        );
+
+        // Confirm GetAssertion unwraps and signs using the credential ID.
+        let mut get = assertion_parameters();
+        get.allow_list = Some(vec![PublicKeyCredentialDescriptor {
+            key_type: PublicKeyCredentialType::PublicKey,
+            key_id: credential_id,
+            transports: None,
+        }]);
+        let ResponseData::AuthenticatorGetAssertion(assertion) = state
+            .process_get_assertion(&mut env, get, DUMMY_CHANNEL)
+            .unwrap()
+        else {
+            panic!("expected assertion")
+        };
+        assert!(!assertion.signature.is_empty());
+        env.set_wrapped_key_len(None);
+    }
+
+    #[test]
+    fn large_wrapped_key_non_resident_roundtrip_es256() {
+        // OpenTitan P-256 wrapped key (120 bytes): fits in v1 without credBlob, uses v2 with it.
+        check_non_resident_roundtrip(120, ES256_CRED_PARAM, None, CBOR_CREDENTIAL_ID_VERSION);
+        check_non_resident_roundtrip(
+            120,
+            ES256_CRED_PARAM,
+            Some(vec![0xBB; 32]),
+            CBOR_CREDENTIAL_ID_V2_VERSION,
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "ed25519")]
+    fn large_wrapped_key_non_resident_roundtrip_ed25519() {
+        // OpenTitan Ed25519 wrapped key (120 bytes): fits in v1 without credBlob, uses v2 with it.
+        check_non_resident_roundtrip(120, EDDSA_CRED_PARAM, None, CBOR_CREDENTIAL_ID_VERSION);
+        check_non_resident_roundtrip(
+            120,
+            EDDSA_CRED_PARAM,
+            Some(vec![0xBB; 32]),
+            CBOR_CREDENTIAL_ID_V2_VERSION,
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "es384")]
+    fn large_wrapped_key_non_resident_roundtrip_es384() {
+        // OpenTitan P-384 wrapped key (152 bytes): uses v2 even without credBlob.
+        check_non_resident_roundtrip(152, ES384_CRED_PARAM, None, CBOR_CREDENTIAL_ID_V2_VERSION);
+        check_non_resident_roundtrip(
+            152,
+            ES384_CRED_PARAM,
+            Some(vec![0xBB; 32]),
+            CBOR_CREDENTIAL_ID_V2_VERSION,
+        );
+    }
+
+    #[test]
+    fn large_wrapped_key_non_resident_roundtrip_pqc_size() {
+        // PQC-sized wrapped key (2048 bytes): unbounded v2.
+        check_non_resident_roundtrip(2048, ES256_CRED_PARAM, None, CBOR_CREDENTIAL_ID_V2_VERSION);
     }
 
     #[test]

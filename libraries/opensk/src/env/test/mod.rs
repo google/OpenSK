@@ -222,6 +222,14 @@ impl TestEnv {
         crate::api::crypto::software_crypto::FAIL_DIFFIE_HELLMAN.set(fail);
     }
 
+    /// Pads exported software signing keys to the given length (and expects that
+    /// length on import) on the current thread, across all environments. Other
+    /// threads are unaffected. Call with None to reset.
+    #[cfg(test)]
+    pub(crate) fn set_wrapped_key_len(&mut self, len: Option<usize>) {
+        crate::api::crypto::software_crypto::WRAPPED_KEY_LEN.set(len);
+    }
+
     pub fn customization_mut(&mut self) -> &mut TestCustomization {
         &mut self.customization
     }

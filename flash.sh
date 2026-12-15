@@ -105,8 +105,12 @@ case $TARGET in
       "${CMD[@]}"
     ;;
   nrf52840dk)
+    RUNNER_FEATURES="usb-ctap"
+    if [[ ",$FEATURES," == *",fingerprint,"* ]]; then
+      RUNNER_FEATURES+=",fpc2534"
+    fi
     cargo xtask --release --native applet rust ../.. --opt-level=z --features="$FEATURES" \
-      runner nordic --opt-level=z --features=usb-ctap \
+      runner nordic --opt-level=z --features="$RUNNER_FEATURES" \
         --features="$SOFTWARE_CRYPTO_FEATURES" \
       "${CMD[@]}"
     ;;

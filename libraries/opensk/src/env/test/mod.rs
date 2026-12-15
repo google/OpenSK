@@ -41,7 +41,7 @@ pub mod customization;
 pub struct TestEnv {
     rng: TestRng,
     user_presence: TestUserPresence,
-    store: TestStore,
+    store: Store<BufferStorage>,
     customization: TestCustomization,
     clock: TestClock,
     soft_reset: bool,
@@ -100,6 +100,7 @@ pub struct TestUserPresence {
 }
 
 #[cfg(feature = "fingerprint")]
+#[derive(Debug)]
 pub struct TestFingerprint {
     // TODO more complete fake
     /// The templates the sensor holds, whether they are enrolled or not.
@@ -107,8 +108,18 @@ pub struct TestFingerprint {
     template_counter: usize,
     progress: Option<usize>,
     check: fn() -> Result<(), FingerprintCheckError>,
-    /// The enrollments, i.e. the template IDs and friendly names the environment stores.
-    store: TestStore,
+}
+
+#[cfg(feature = "fingerprint")]
+impl Default for TestFingerprint {
+    fn default() -> Self {
+        TestFingerprint {
+            sensor_templates: Vec::new(),
+            template_counter: 0,
+            progress: None,
+            check: || Ok(()),
+        }
+    }
 }
 
 pub struct TestWrite;
@@ -134,35 +145,24 @@ fn new_storage() -> BufferStorage {
     BufferStorage::new(store, options)
 }
 
-/// The persistent store, shared with the fingerprint implementation.
-#[derive(Clone)]
-pub struct TestStore(Arc<Mutex<Store<BufferStorage>>>);
-
-impl Persist for TestStore {
+impl Persist for TestEnv {
     fn find(&self, key: usize) -> CtapResult<Option<Vec<u8>>> {
-        Ok(self.0.lock().unwrap().find(key)?)
+        Ok(self.store.find(key)?)
     }
 
     fn insert(&mut self, key: usize, value: &[u8]) -> CtapResult<()> {
-        Ok(self.0.lock().unwrap().insert(key, value)?)
+        Ok(self.store.insert(key, value)?)
     }
 
     fn remove(&mut self, key: usize) -> CtapResult<()> {
-        Ok(self.0.lock().unwrap().remove(key)?)
+        Ok(self.store.remove(key)?)
     }
 
     fn iter(&self) -> CtapResult<PersistIter<'_>> {
-        let keys: Vec<CtapResult<usize>> = self
-            .0
-            .lock()
-            .unwrap()
-            .iter()?
-            .map(|handle| match handle {
-                Ok(handle) => Ok(handle.get_key()),
-                Err(error) => Err(error.into()),
-            })
-            .collect();
-        Ok(Box::new(keys.into_iter()))
+        Ok(Box::new(self.store.iter()?.map(|handle| match handle {
+            Ok(handle) => Ok(handle.get_key()),
+            Err(error) => Err(error.into()),
+        })))
     }
 }
 
@@ -185,11 +185,11 @@ impl Default for TestEnv {
             check: Box::new(|| Ok(())),
         };
         let storage = new_storage();
-        let store = TestStore(Arc::new(Mutex::new(Store::new(storage).ok().unwrap())));
+        let store = Store::new(storage).ok().unwrap();
         let customization = DEFAULT_CUSTOMIZATION.into();
         let clock = TestClock::default();
         #[cfg(feature = "fingerprint")]
-        let fingerprint = TestFingerprint::new(store.clone());
+        let fingerprint = TestFingerprint::default();
         TestEnv {
             rng,
             user_presence,
@@ -258,6 +258,26 @@ impl TestEnv {
         }
         template_id.ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)
     }
+
+    /// Overrides the result of `check_fingerprint` when an enrolled template matches.
+    #[cfg(feature = "fingerprint")]
+    pub fn set_check(&mut self, check: fn() -> Result<(), FingerprintCheckError>) {
+        self.fingerprint.check = check;
+    }
+
+    /// Enrolls a template ID that the sensor doesn't hold.
+    ///
+    /// User verification is allowed, but no finger matches.
+    #[cfg(feature = "fingerprint")]
+    pub fn add_enrollment(&mut self, template_id: Vec<u8>) -> CtapResult<()> {
+        helper::insert_template(self, template_id)
+    }
+
+    /// Adds a template to the sensor, without enrolling it.
+    #[cfg(feature = "fingerprint")]
+    pub fn add_sensor_template(&mut self) -> Vec<u8> {
+        self.fingerprint.add_sensor_template()
+    }
 }
 
 impl TestUserPresence {
@@ -268,30 +288,7 @@ impl TestUserPresence {
 
 #[cfg(feature = "fingerprint")]
 impl TestFingerprint {
-    fn new(store: TestStore) -> Self {
-        TestFingerprint {
-            sensor_templates: Vec::new(),
-            template_counter: 0,
-            progress: None,
-            check: || Ok(()),
-            store,
-        }
-    }
-
-    /// Overrides the result of `check_fingerprint` when an enrolled template matches.
-    pub fn set_check(&mut self, check: fn() -> Result<(), FingerprintCheckError>) {
-        self.check = check;
-    }
-
-    /// Enrolls a template ID that the sensor doesn't hold.
-    ///
-    /// User verification is allowed, but no finger matches.
-    pub fn add_enrollment(&mut self, template_id: Vec<u8>) -> CtapResult<()> {
-        helper::insert_template(&mut self.store, template_id)
-    }
-
-    /// Adds a template to the sensor, without enrolling it.
-    pub fn add_sensor_template(&mut self) -> Vec<u8> {
+    fn add_sensor_template(&mut self) -> Vec<u8> {
         self.template_counter += 1;
         let template_id = Vec::from(&self.template_counter.to_be_bytes());
         self.sensor_templates.push(template_id.clone());
@@ -322,27 +319,28 @@ impl UserPresence for TestUserPresence {
 }
 
 #[cfg(feature = "fingerprint")]
-impl Fingerprint for TestFingerprint {
+impl Fingerprint for TestEnv {
     fn init(&mut self) -> CtapResult<()> {
-        let enrollments: Vec<Vec<u8>> = helper::list_templates(&mut self.store)?
+        let enrollments: Vec<Vec<u8>> = helper::list_templates(self)?
             .into_iter()
             .map(|template_info| template_info.template_id)
             .collect();
-        self.sensor_templates
+        self.fingerprint
+            .sensor_templates
             .retain(|template_id| enrollments.contains(template_id));
         Ok(())
     }
 
     fn list_enrollments(&mut self) -> CtapResult<Vec<TemplateInfo>> {
-        helper::list_templates(&mut self.store)
+        helper::list_templates(self)
     }
 
     fn set_friendly_name(&mut self, template_id: &[u8], friendly_name: String) -> CtapResult<()> {
-        helper::set_friendly_name(&mut self.store, template_id, friendly_name)
+        helper::set_friendly_name(self, template_id, friendly_name)
     }
 
     fn prepare_enrollment(&mut self) -> CtapResult<()> {
-        self.progress = Some(0);
+        self.fingerprint.progress = Some(0);
         Ok(())
     }
 
@@ -350,17 +348,17 @@ impl Fingerprint for TestFingerprint {
         &mut self,
         _timeout_ms: Option<usize>,
     ) -> CtapResult<(Ctap2EnrollFeedback, usize, Option<Vec<u8>>)> {
-        if let Some(progress) = self.progress {
+        if let Some(progress) = self.fingerprint.progress {
             if progress == 0 {
-                self.progress = Some(1);
+                self.fingerprint.progress = Some(1);
                 Ok((Ctap2EnrollFeedback::FpPoorQuality, 1, None))
             } else {
-                self.progress = None;
-                let template_id = self.add_sensor_template();
+                self.fingerprint.progress = None;
+                let template_id = self.fingerprint.add_sensor_template();
                 // The sensor holds the template now. If the enrollment doesn't fit in the store,
                 // delete it, or it stays behind without being enrolled.
-                if let Err(error) = helper::insert_template(&mut self.store, template_id.clone()) {
-                    self.remove_sensor_template(&template_id);
+                if let Err(error) = helper::insert_template(self, template_id.clone()) {
+                    self.fingerprint.remove_sensor_template(&template_id);
                     return Err(error);
                 }
                 Ok((Ctap2EnrollFeedback::FpGood, 0, Some(template_id)))
@@ -371,13 +369,13 @@ impl Fingerprint for TestFingerprint {
     }
 
     fn cancel_enrollment(&mut self) -> CtapResult<()> {
-        self.progress = None;
+        self.fingerprint.progress = None;
         Ok(())
     }
 
     fn remove_enrollment(&mut self, template_id: &[u8]) -> CtapResult<()> {
-        helper::remove_template(&mut self.store, template_id)?;
-        self.remove_sensor_template(template_id);
+        helper::remove_template(self, template_id)?;
+        self.fingerprint.remove_sensor_template(template_id);
         Ok(())
     }
 
@@ -388,12 +386,13 @@ impl Fingerprint for TestFingerprint {
     fn check_fingerprint(&mut self, _timeout_ms: usize) -> Result<(), FingerprintCheckError> {
         // The sensor matches the template it created last, whether it is enrolled or not.
         let template_id = self
+            .fingerprint
             .sensor_templates
             .last()
             .ok_or(FingerprintCheckError::NoMatch)?
             .clone();
-        match helper::is_template_enrolled(&mut self.store, &template_id) {
-            Ok(true) => (self.check)(),
+        match helper::is_template_enrolled(self, &template_id) {
+            Ok(true) => (self.fingerprint.check)(),
             Ok(false) => Err(FingerprintCheckError::NoMatch),
             Err(_) => Err(FingerprintCheckError::Other),
         }
@@ -417,7 +416,7 @@ impl key_store::Helper for TestEnv {}
 impl Env for TestEnv {
     type Rng = TestRng;
     type UserPresence = TestUserPresence;
-    type Persist = TestStore;
+    type Persist = Self;
     type KeyStore = Self;
     type Clock = TestClock;
     type Write = TestWrite;
@@ -425,7 +424,7 @@ impl Env for TestEnv {
     type HidConnection = Self;
     type Crypto = SoftwareCrypto;
     #[cfg(feature = "fingerprint")]
-    type Fingerprint = TestFingerprint;
+    type Fingerprint = Self;
 
     fn rng(&mut self) -> &mut Self::Rng {
         &mut self.rng
@@ -436,12 +435,12 @@ impl Env for TestEnv {
     }
 
     #[cfg(feature = "fingerprint")]
-    fn fingerprint(&mut self) -> &mut Self::Fingerprint {
-        &mut self.fingerprint
+    fn fingerprint(&mut self) -> &mut Self {
+        self
     }
 
-    fn persist(&mut self) -> &mut TestStore {
-        &mut self.store
+    fn persist(&mut self) -> &mut Self {
+        self
     }
 
     fn key_store(&mut self) -> &mut Self {

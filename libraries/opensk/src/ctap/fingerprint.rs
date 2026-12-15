@@ -506,7 +506,7 @@ mod test {
         let mut env = TestEnv::default();
         env.create_fingerprint().unwrap();
         let template_id = env.fingerprint().add_sensor_template();
-        env.fingerprint().init().unwrap();
+        Fingerprint::init(env.fingerprint()).unwrap();
         // The leftover template is gone from the sensor, so the enrolled finger matches again.
         assert_eq!(
             env.fingerprint().remove_enrollment(&template_id),

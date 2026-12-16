@@ -18,8 +18,6 @@
 wasefire::applet!();
 
 use opensk::Transport;
-use opensk::api::connection::{HidConnection as _, RecvStatus, UsbEndpoint};
-use opensk::env::Env as _;
 
 mod blink;
 mod env;
@@ -36,29 +34,29 @@ fn main() -> ! {
         update_state(&mut wink, opensk_ctap.should_wink(), || {
             blink::Blink::new_ms(100)
         });
-        let mut recv_packet = Some([0; 64]);
+        let mut recv_packet = [0; 64];
         let mut timeout = false;
         timeout |= wink.is_some();
         #[cfg(feature = "ctap1")]
         (timeout |= u2f.is_some());
-        match env::hid_connection::recv(recv_packet.as_mut().unwrap(), timeout.then_some(500))
-            .unwrap()
-        {
-            RecvStatus::Timeout => recv_packet = None,
-            RecvStatus::Received(endpoint) => assert_eq!(endpoint, UsbEndpoint::MainHid),
-        }
+        let received = match env::hid_connection::recv(&mut recv_packet, timeout.then_some(500)) {
+            Ok(x) => x,
+            Err(error) => {
+                debug!("Failed to receive HID packet: {error}");
+                false
+            }
+        };
         #[cfg(feature = "ctap1")]
         if u2f.as_ref().is_some_and(|x| x.is_present()) {
             u2f = None;
             opensk_ctap.u2f_grant_user_presence();
         }
-        if let Some(recv_packet) = recv_packet {
+        if received {
             for send_packet in opensk_ctap.process_hid_packet(&recv_packet, Transport::MainHid) {
-                opensk_ctap
-                    .env()
-                    .hid_connection()
-                    .send(&send_packet, UsbEndpoint::MainHid)
-                    .unwrap();
+                if let Err(error) = env::hid_connection::send(&send_packet) {
+                    debug!("Failed to send HID packet: {error}");
+                    break;
+                }
             }
         }
         #[cfg(feature = "ctap1")]

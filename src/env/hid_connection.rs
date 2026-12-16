@@ -14,37 +14,44 @@
 
 use opensk::api::connection::{HidConnection, RecvStatus, UsbEndpoint};
 use opensk::ctap::status_code::CtapResult;
-use wasefire::scheduling;
 use wasefire::timer::Timeout;
 use wasefire::usb::ctap;
+use wasefire::{Error, scheduling};
 
 use crate::env::{WasefireEnv, convert_error};
 
 impl HidConnection for WasefireEnv {
     fn send(&mut self, packet: &[u8; 64], endpoint: UsbEndpoint) -> CtapResult<()> {
         let UsbEndpoint::MainHid = endpoint;
-        let mut listener = ctap::Listener::new(ctap::Event::Write);
-        while !ctap::write(packet).map_err(convert_error)? {
-            scheduling::wait_until(|| listener.is_notified());
-        }
-        Ok(())
+        send(packet).map_err(convert_error)
     }
 
     fn recv(&mut self, packet: &mut [u8; 64], timeout_ms: usize) -> CtapResult<RecvStatus> {
-        recv(packet, Some(timeout_ms))
+        match recv(packet, Some(timeout_ms)).map_err(convert_error)? {
+            true => Ok(RecvStatus::Received(UsbEndpoint::MainHid)),
+            false => Ok(RecvStatus::Timeout),
+        }
     }
 }
 
-pub(crate) fn recv(packet: &mut [u8; 64], timeout_ms: Option<usize>) -> CtapResult<RecvStatus> {
+pub(crate) fn send(packet: &[u8; 64]) -> Result<(), Error> {
+    let mut listener = ctap::Listener::new(ctap::Event::Write);
+    while !ctap::write(packet)? {
+        scheduling::wait_until(|| listener.is_notified());
+    }
+    Ok(())
+}
+
+pub(crate) fn recv(packet: &mut [u8; 64], timeout_ms: Option<usize>) -> Result<bool, Error> {
     let mut listener = ctap::Listener::new(ctap::Event::Read);
     let timeout = timeout_ms.map(Timeout::new_ms);
     let timeout_is_over = || timeout.as_ref().is_some_and(Timeout::is_over);
     loop {
-        if ctap::read(packet).map_err(convert_error)? {
-            return Ok(RecvStatus::Received(UsbEndpoint::MainHid));
+        if ctap::read(packet)? {
+            return Ok(true);
         }
         if timeout_is_over() {
-            return Ok(RecvStatus::Timeout);
+            return Ok(false);
         }
         scheduling::wait_until(|| timeout_is_over() || listener.is_notified());
     }

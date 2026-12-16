@@ -466,6 +466,7 @@ pub struct AssertionState {
     assertion_input: AssertionInput,
     // Sorted by ascending order of creation, so the last element is the most recent one.
     next_credential_keys: Vec<usize>,
+    uses_token: bool,
 }
 
 /// Stores which command currently holds state for subsequent calls.
@@ -475,6 +476,18 @@ pub enum StatefulCommand {
     EnumerateRps(usize),
     EnumerateCredentials(Vec<usize>),
     LargeBlob(LargeBlobState),
+}
+
+impl StatefulCommand {
+    /// Returns whether the state-initializing command was authenticated with a pinUvAuthToken.
+    fn uses_token(&self) -> bool {
+        match self {
+            StatefulCommand::Reset => false,
+            StatefulCommand::GetAssertion(state) => state.uses_token,
+            StatefulCommand::EnumerateRps(_) | StatefulCommand::EnumerateCredentials(_) => true,
+            StatefulCommand::LargeBlob(state) => state.uses_token(),
+        }
+    }
 }
 
 /// Stores the current CTAP command state and when it times out.
@@ -528,6 +541,17 @@ impl<E: Env> StatefulPermission<E> {
         self.permission = <E::Clock as Clock>::Timer::default();
         self.command_type = None;
         self.channel = None;
+    }
+
+    /// Clears all state if the current stateful command was authenticated with a pinUvAuthToken.
+    pub fn clear_token_authenticated(&mut self) {
+        if self
+            .command_type
+            .as_ref()
+            .is_some_and(StatefulCommand::uses_token)
+        {
+            self.clear();
+        }
     }
 
     /// Clears all state if communication is coming from a different channel.
@@ -707,10 +731,20 @@ impl<E: Env> CtapState<E> {
         self.stateful_command_permission.clear_old_channels(channel);
     }
 
+    /// Updates running timers and clears stateful commands tied to an expired token.
+    ///
+    /// Returns whether a pinUvAuthToken is still active.
+    fn update_timeouts(&mut self, env: &mut E) -> bool {
+        let has_token = self.client_pin.has_token(env);
+        if !has_token {
+            self.stateful_command_permission.clear_token_authenticated();
+        }
+        has_token
+    }
+
     /// Checks if the application has any timers running.
     pub fn can_sleep(&mut self, env: &mut E) -> bool {
-        !self.client_pin.has_token(env)
-            && self.stateful_command_permission.get_command(env).is_err()
+        !self.update_timeouts(env) && self.stateful_command_permission.get_command(env).is_err()
     }
 
     pub fn process_command(
@@ -758,7 +792,7 @@ impl<E: Env> CtapState<E> {
     ) -> CtapResult<ResponseData> {
         // The auth token timeouts are checked once here, to make error codes consistent. If your
         // auth token hasn't timed out now, you can fully use it for this command.
-        self.client_pin.update_timeouts(env);
+        self.update_timeouts(env);
         if !matches!(&command, Command::AuthenticatorGetInfo) {
             self.clear_other_channels(channel);
         }
@@ -1446,6 +1480,7 @@ impl<E: Env> CtapState<E> {
             let assertion_state = StatefulCommand::GetAssertion(Box::new(AssertionState {
                 assertion_input: assertion_input.clone(),
                 next_credential_keys,
+                uses_token: has_pin_uv_auth_param,
             }));
             self.stateful_command_permission
                 .set_command(env, assertion_state, channel);
@@ -4459,6 +4494,352 @@ mod test {
     }
 
     #[test]
+    fn test_token_expiration_clears_enumerate_rps() {
+        let mut env = TestEnv::default();
+        let mut ctap_state = CtapState::<TestEnv>::new(&mut env);
+        for i in 0..3 {
+            let mut make_credential_params = create_minimal_make_credential_parameters();
+            make_credential_params.rp.rp_id = i.to_string();
+            ctap_state
+                .process_make_credential(&mut env, make_credential_params, DUMMY_CHANNEL)
+                .unwrap();
+        }
+        let key_agreement_key = EcdhSk::<TestEnv>::random(env.rng());
+        let pin_uv_auth_token = [0x55; PIN_TOKEN_LENGTH];
+        ctap_state.client_pin = ClientPin::<TestEnv>::new_test(
+            &mut env,
+            key_agreement_key,
+            pin_uv_auth_token,
+            PinUvAuthProtocol::V1,
+        );
+        env.persist().set_pin(&[0u8; 16], 4).unwrap();
+
+        let token_elapsed_before_start = 20_000;
+        let remaining_token_lifetime =
+            token_state::INITIAL_USAGE_TIME_LIMIT_MS - token_elapsed_before_start;
+        env.clock().advance(token_elapsed_before_start);
+
+        let pin_uv_auth_param = authenticate_pin_uv_auth_token(
+            &pin_uv_auth_token,
+            &[CredentialManagementSubCommand::EnumerateRpsBegin as u8],
+            PinUvAuthProtocol::V1,
+        );
+        let response = ctap_state.process_parsed_command(
+            &mut env,
+            Command::AuthenticatorCredentialManagement(
+                AuthenticatorCredentialManagementParameters {
+                    sub_command: CredentialManagementSubCommand::EnumerateRpsBegin,
+                    sub_command_params: None,
+                    pin_uv_auth_protocol: Some(PinUvAuthProtocol::V1),
+                    pin_uv_auth_param: Some(pin_uv_auth_param),
+                },
+            ),
+            DUMMY_CHANNEL,
+        );
+        assert!(matches!(
+            response,
+            Ok(ResponseData::AuthenticatorCredentialManagement(_))
+        ));
+
+        let next_rp = || {
+            Command::AuthenticatorCredentialManagement(
+                AuthenticatorCredentialManagementParameters {
+                    sub_command: CredentialManagementSubCommand::EnumerateRpsGetNextRp,
+                    sub_command_params: None,
+                    pin_uv_auth_protocol: None,
+                    pin_uv_auth_param: None,
+                },
+            )
+        };
+        env.clock().advance(remaining_token_lifetime - 1);
+        assert!(!ctap_state.can_sleep(&mut env));
+        assert!(matches!(
+            ctap_state.process_parsed_command(&mut env, next_rp(), DUMMY_CHANNEL),
+            Ok(ResponseData::AuthenticatorCredentialManagement(_))
+        ));
+
+        // Token expires before the 30-second stateful command timeout elapses.
+        env.clock().advance(1);
+        assert!(ctap_state.can_sleep(&mut env));
+        assert_eq!(
+            ctap_state.process_parsed_command(&mut env, next_rp(), DUMMY_CHANNEL),
+            Err(Ctap2StatusCode::CTAP2_ERR_NOT_ALLOWED)
+        );
+    }
+
+    #[test]
+    fn test_token_expiration_clears_enumerate_credentials() {
+        let mut env = TestEnv::default();
+        let mut ctap_state = CtapState::<TestEnv>::new(&mut env);
+        for i in 0..3 {
+            let mut make_credential_params = create_minimal_make_credential_parameters();
+            make_credential_params.user.user_id = vec![i];
+            ctap_state
+                .process_make_credential(&mut env, make_credential_params, DUMMY_CHANNEL)
+                .unwrap();
+        }
+        let key_agreement_key = EcdhSk::<TestEnv>::random(env.rng());
+        let pin_uv_auth_token = [0x55; PIN_TOKEN_LENGTH];
+        ctap_state.client_pin = ClientPin::<TestEnv>::new_test(
+            &mut env,
+            key_agreement_key,
+            pin_uv_auth_token,
+            PinUvAuthProtocol::V1,
+        );
+        env.persist().set_pin(&[0u8; 16], 4).unwrap();
+
+        let token_elapsed_before_start = 20_000;
+        let remaining_token_lifetime =
+            token_state::INITIAL_USAGE_TIME_LIMIT_MS - token_elapsed_before_start;
+        env.clock().advance(token_elapsed_before_start);
+
+        let sub_command_params = cbor_map! {
+            0x01 => Sha::<TestEnv>::digest(b"example.com").to_vec(),
+        };
+        let mut message = vec![CredentialManagementSubCommand::EnumerateCredentialsBegin as u8];
+        cbor_write(sub_command_params.clone(), &mut message).unwrap();
+        let pin_uv_auth_param =
+            authenticate_pin_uv_auth_token(&pin_uv_auth_token, &message, PinUvAuthProtocol::V1);
+        let response = ctap_state.process_parsed_command(
+            &mut env,
+            Command::AuthenticatorCredentialManagement(
+                AuthenticatorCredentialManagementParameters {
+                    sub_command: CredentialManagementSubCommand::EnumerateCredentialsBegin,
+                    sub_command_params: Some(sub_command_params),
+                    pin_uv_auth_protocol: Some(PinUvAuthProtocol::V1),
+                    pin_uv_auth_param: Some(pin_uv_auth_param),
+                },
+            ),
+            DUMMY_CHANNEL,
+        );
+        assert!(matches!(
+            response,
+            Ok(ResponseData::AuthenticatorCredentialManagement(_))
+        ));
+
+        let next_cred = || {
+            Command::AuthenticatorCredentialManagement(
+                AuthenticatorCredentialManagementParameters {
+                    sub_command:
+                        CredentialManagementSubCommand::EnumerateCredentialsGetNextCredential,
+                    sub_command_params: None,
+                    pin_uv_auth_protocol: None,
+                    pin_uv_auth_param: None,
+                },
+            )
+        };
+        env.clock().advance(remaining_token_lifetime - 1);
+        assert!(matches!(
+            ctap_state.process_parsed_command(&mut env, next_cred(), DUMMY_CHANNEL),
+            Ok(ResponseData::AuthenticatorCredentialManagement(_))
+        ));
+
+        // Token expires before the 30-second stateful command timeout elapses.
+        env.clock().advance(1);
+        assert_eq!(
+            ctap_state.process_parsed_command(&mut env, next_cred(), DUMMY_CHANNEL),
+            Err(Ctap2StatusCode::CTAP2_ERR_NOT_ALLOWED)
+        );
+    }
+
+    #[test]
+    fn test_token_expiration_clears_authenticated_get_assertion() {
+        let mut env = TestEnv::default();
+        let mut ctap_state = CtapState::<TestEnv>::new(&mut env);
+        for i in 0..3 {
+            let mut make_credential_params = create_minimal_make_credential_parameters();
+            make_credential_params.user.user_id = vec![i];
+            ctap_state
+                .process_make_credential(&mut env, make_credential_params, DUMMY_CHANNEL)
+                .unwrap();
+        }
+        let key_agreement_key = EcdhSk::<TestEnv>::random(env.rng());
+        let pin_uv_auth_token = [0x55; PIN_TOKEN_LENGTH];
+        ctap_state.client_pin = ClientPin::<TestEnv>::new_test(
+            &mut env,
+            key_agreement_key,
+            pin_uv_auth_token,
+            PinUvAuthProtocol::V1,
+        );
+        env.persist().set_pin(&[0u8; 16], 4).unwrap();
+
+        let token_elapsed_before_start = 20_000;
+        let remaining_token_lifetime =
+            token_state::INITIAL_USAGE_TIME_LIMIT_MS - token_elapsed_before_start;
+        env.clock().advance(token_elapsed_before_start);
+
+        let client_data_hash = vec![0xCD; 32];
+        let pin_uv_auth_param = authenticate_pin_uv_auth_token(
+            &pin_uv_auth_token,
+            &client_data_hash,
+            PinUvAuthProtocol::V1,
+        );
+        let response = ctap_state.process_parsed_command(
+            &mut env,
+            Command::AuthenticatorGetAssertion(AuthenticatorGetAssertionParameters {
+                rp_id: String::from("example.com"),
+                client_data_hash,
+                allow_list: None,
+                extensions: GetAssertionExtensions::default(),
+                options: GetAssertionOptions {
+                    up: true,
+                    uv: false,
+                },
+                pin_uv_auth_param: Some(pin_uv_auth_param),
+                pin_uv_auth_protocol: Some(PinUvAuthProtocol::V1),
+            }),
+            DUMMY_CHANNEL,
+        );
+        assert!(matches!(
+            response,
+            Ok(ResponseData::AuthenticatorGetAssertion(_))
+        ));
+
+        env.clock().advance(remaining_token_lifetime - 1);
+        assert!(matches!(
+            ctap_state.process_parsed_command(
+                &mut env,
+                Command::AuthenticatorGetNextAssertion,
+                DUMMY_CHANNEL,
+            ),
+            Ok(ResponseData::AuthenticatorGetNextAssertion(_))
+        ));
+
+        // Token expires before the 30-second stateful command timeout elapses.
+        env.clock().advance(1);
+        assert_eq!(
+            ctap_state.process_parsed_command(
+                &mut env,
+                Command::AuthenticatorGetNextAssertion,
+                DUMMY_CHANNEL,
+            ),
+            Err(Ctap2StatusCode::CTAP2_ERR_NOT_ALLOWED)
+        );
+    }
+
+    #[test]
+    fn test_token_expiration_preserves_unauthenticated_get_assertion() {
+        let mut env = TestEnv::default();
+        let mut ctap_state = CtapState::<TestEnv>::new(&mut env);
+        for i in 0..3 {
+            let mut make_credential_params = create_minimal_make_credential_parameters();
+            make_credential_params.user.user_id = vec![i];
+            ctap_state
+                .process_make_credential(&mut env, make_credential_params, DUMMY_CHANNEL)
+                .unwrap();
+        }
+        let key_agreement_key = EcdhSk::<TestEnv>::random(env.rng());
+        let pin_uv_auth_token = [0x55; PIN_TOKEN_LENGTH];
+        ctap_state.client_pin = ClientPin::<TestEnv>::new_test(
+            &mut env,
+            key_agreement_key,
+            pin_uv_auth_token,
+            PinUvAuthProtocol::V1,
+        );
+        env.persist().set_pin(&[0u8; 16], 4).unwrap();
+
+        let token_elapsed_before_start = 20_000;
+        let remaining_token_lifetime =
+            token_state::INITIAL_USAGE_TIME_LIMIT_MS - token_elapsed_before_start;
+        env.clock().advance(token_elapsed_before_start);
+
+        let response = ctap_state.process_parsed_command(
+            &mut env,
+            Command::AuthenticatorGetAssertion(AuthenticatorGetAssertionParameters {
+                rp_id: String::from("example.com"),
+                client_data_hash: vec![0xCD; 32],
+                allow_list: None,
+                extensions: GetAssertionExtensions::default(),
+                options: GetAssertionOptions {
+                    up: false,
+                    uv: false,
+                },
+                pin_uv_auth_param: None,
+                pin_uv_auth_protocol: None,
+            }),
+            DUMMY_CHANNEL,
+        );
+        assert!(matches!(
+            response,
+            Ok(ResponseData::AuthenticatorGetAssertion(_))
+        ));
+
+        // Unrelated token expires, but the unauthenticated assertion remains active.
+        env.clock().advance(remaining_token_lifetime);
+        assert!(!ctap_state.can_sleep(&mut env));
+        assert!(matches!(
+            ctap_state.process_parsed_command(
+                &mut env,
+                Command::AuthenticatorGetNextAssertion,
+                DUMMY_CHANNEL,
+            ),
+            Ok(ResponseData::AuthenticatorGetNextAssertion(_))
+        ));
+    }
+
+    #[test]
+    fn test_token_expiration_clears_authenticated_large_blob() {
+        let mut env = TestEnv::default();
+        let key_agreement_key = EcdhSk::<TestEnv>::random(env.rng());
+        let pin_uv_auth_token = [0x55; PIN_TOKEN_LENGTH];
+        let mut ctap_state = CtapState::<TestEnv>::new(&mut env);
+        ctap_state.client_pin = ClientPin::<TestEnv>::new_test(
+            &mut env,
+            key_agreement_key,
+            pin_uv_auth_token,
+            PinUvAuthProtocol::V1,
+        );
+        env.persist().set_pin(&[0u8; 16], 4).unwrap();
+
+        let token_elapsed_before_start = 20_000;
+        let remaining_token_lifetime =
+            token_state::INITIAL_USAGE_TIME_LIMIT_MS - token_elapsed_before_start;
+        env.clock().advance(token_elapsed_before_start);
+
+        let make_fragment = |offset: usize, length: Option<usize>, data: Vec<u8>| {
+            let mut large_blob_data = vec![0xFF; 32];
+            large_blob_data.extend(&[0x0C, 0x00]);
+            large_blob_data.extend(&(offset as u32).to_le_bytes());
+            large_blob_data.extend(&Sha::<TestEnv>::digest(&data));
+            let pin_uv_auth_param = authenticate_pin_uv_auth_token(
+                &pin_uv_auth_token,
+                &large_blob_data,
+                PinUvAuthProtocol::V1,
+            );
+            Command::AuthenticatorLargeBlobs(AuthenticatorLargeBlobsParameters {
+                get: None,
+                set: Some(data),
+                offset,
+                length,
+                pin_uv_auth_param: Some(pin_uv_auth_param),
+                pin_uv_auth_protocol: Some(PinUvAuthProtocol::V1),
+            })
+        };
+
+        assert_eq!(
+            ctap_state.process_parsed_command(
+                &mut env,
+                make_fragment(0, Some(40), vec![0xAA; 20]),
+                DUMMY_CHANNEL,
+            ),
+            Ok(ResponseData::AuthenticatorLargeBlobs(None))
+        );
+        assert!(!ctap_state.can_sleep(&mut env));
+
+        // Token expires before the 30-second stateful command timeout elapses.
+        env.clock().advance(remaining_token_lifetime);
+        assert!(ctap_state.can_sleep(&mut env));
+        assert_eq!(
+            ctap_state.process_parsed_command(
+                &mut env,
+                make_fragment(20, None, vec![0xBB; 20]),
+                DUMMY_CHANNEL,
+            ),
+            Err(Ctap2StatusCode::CTAP1_ERR_INVALID_SEQ)
+        );
+    }
+
+    #[test]
     fn test_check_user_presence() {
         // This TestEnv always returns successful user_presence checks.
         let mut env = TestEnv::default();
@@ -4675,6 +5056,13 @@ mod test {
     #[test]
     fn failed_enumeration_continuation_clears_stateful_command() {
         let (mut env, mut state, keys) = prepare_corrupted_continuation();
+        let key_agreement_key = EcdhSk::<TestEnv>::random(env.rng());
+        state.client_pin = ClientPin::<TestEnv>::new_test(
+            &mut env,
+            key_agreement_key,
+            [0x55; 32],
+            PinUvAuthProtocol::V1,
+        );
         state.stateful_command_permission.set_command(
             &mut env,
             StatefulCommand::EnumerateCredentials(keys),

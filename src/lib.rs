@@ -18,7 +18,6 @@
 wasefire::applet!();
 
 use opensk::Transport;
-use opensk::api::connection::{RecvStatus, UsbEndpoint};
 
 mod blink;
 mod env;
@@ -41,11 +40,7 @@ fn main() -> ! {
         #[cfg(feature = "ctap1")]
         (timeout |= u2f.is_some());
         let received = match env::hid_connection::recv(&mut recv_packet, timeout.then_some(500)) {
-            Ok(RecvStatus::Timeout) => false,
-            Ok(RecvStatus::Received(endpoint)) => {
-                assert_eq!(endpoint, UsbEndpoint::MainHid);
-                true
-            }
+            Ok(x) => x,
             Err(error) => {
                 debug!("Failed to receive HID packet: {error}");
                 false

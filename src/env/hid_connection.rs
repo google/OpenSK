@@ -27,7 +27,10 @@ impl HidConnection for WasefireEnv {
     }
 
     fn recv(&mut self, packet: &mut [u8; 64], timeout_ms: usize) -> CtapResult<RecvStatus> {
-        recv(packet, Some(timeout_ms)).map_err(convert_error)
+        match recv(packet, Some(timeout_ms)).map_err(convert_error)? {
+            true => Ok(RecvStatus::Received(UsbEndpoint::MainHid)),
+            false => Ok(RecvStatus::Timeout),
+        }
     }
 }
 
@@ -39,16 +42,16 @@ pub(crate) fn send(packet: &[u8; 64]) -> Result<(), Error> {
     Ok(())
 }
 
-pub(crate) fn recv(packet: &mut [u8; 64], timeout_ms: Option<usize>) -> Result<RecvStatus, Error> {
+pub(crate) fn recv(packet: &mut [u8; 64], timeout_ms: Option<usize>) -> Result<bool, Error> {
     let mut listener = ctap::Listener::new(ctap::Event::Read);
     let timeout = timeout_ms.map(Timeout::new_ms);
     let timeout_is_over = || timeout.as_ref().is_some_and(Timeout::is_over);
     loop {
         if ctap::read(packet)? {
-            return Ok(RecvStatus::Received(UsbEndpoint::MainHid));
+            return Ok(true);
         }
         if timeout_is_over() {
-            return Ok(RecvStatus::Timeout);
+            return Ok(false);
         }
         scheduling::wait_until(|| timeout_is_over() || listener.is_notified());
     }

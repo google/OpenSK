@@ -21,9 +21,13 @@ use opensk::ctap::status_code::{Ctap2StatusCode, CtapResult};
 use wasefire::crypto::ecdsa::{P256, Private};
 use wasefire::error::{Code, Error, Space};
 
-use crate::env::WasefireEnv;
+/// The persistent store of the platform.
+///
+/// This is a handle to the store syscalls, so every part of the applet that needs the store can
+/// hold one.
+pub(crate) struct Store;
 
-impl Persist for WasefireEnv {
+impl Persist for Store {
     fn find(&self, key: usize) -> CtapResult<Option<Vec<u8>>> {
         Ok(wasefire::store::find(key)
             .map_err(convert)?

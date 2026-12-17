@@ -39,7 +39,7 @@ use sk_cbor::destructure_cbor_map;
 /// The maximum length of a user handle, in bytes.
 ///
 /// The WebAuthn level 2 specification limits user handles to 64 bytes, and rejects empty ones.
-const MAX_USER_HANDLE_LENGTH: usize = 64;
+pub(crate) const MAX_USER_HANDLE_LENGTH: usize = 64;
 
 // CTAP specification (version 20190130) section 6.1
 #[derive(Debug, PartialEq, Eq)]

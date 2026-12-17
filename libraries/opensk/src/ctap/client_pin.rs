@@ -490,7 +490,7 @@ impl<E: Env> ClientPin<E> {
         }
         // Since credMgmt, uvBioEnroll and largeBlobs are always true in the options,
         // and noMcGaPermissionsWithClientPin and noMcGaPermissionsWithClientPin are both false,
-        // we only have to check uvAcfg for step 3.4 in CTAP 2.2.
+        // we only have to check authnrCfg for step 3.4 in CTAP 2.2.
         // TODO implement perCredMgmtRO
         #[cfg(not(feature = "config_command"))]
         if permissions & PinPermission::AuthenticatorConfiguration as u8 > 0 {

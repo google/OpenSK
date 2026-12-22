@@ -48,6 +48,10 @@ impl TestCustomization {
         self.allows_pin_protocol_v1 = is_allowed;
     }
 
+    pub fn set_use_signature_counter(&mut self, use_signature_counter: bool) {
+        self.use_signature_counter = use_signature_counter;
+    }
+
     pub fn setup_enterprise_attestation(
         &mut self,
         mode: Option<EnterpriseAttestationMode>,

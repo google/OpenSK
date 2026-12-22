@@ -14,7 +14,7 @@
 
 use super::apdu::{Apdu, ApduStatusCode};
 use super::data_formats::SignatureAlgorithm;
-use super::{CtapState, filter_listed_credential};
+use super::{CtapState, filter_listed_credential, increment_global_signature_counter};
 use crate::api::crypto::EC_FIELD_SIZE;
 use crate::api::crypto::ec_signing::{self, EcPublicKey, EcSecretKey, EcSignature};
 use crate::api::key_store::{CredentialSource, KeyStore};
@@ -346,9 +346,7 @@ impl Ctap1Command {
         if flags == Ctap1Flags::EnforceUpAndSign && !ctap_state.u2f_up_state.consume_up(env) {
             return Err(Ctap1StatusCode::SW_COND_USE_NOT_SATISFIED);
         }
-        ctap_state
-            .increment_global_signature_counter(env)
-            .map_err(|_| Ctap1StatusCode::SW_WRONG_DATA)?;
+        increment_global_signature_counter(env).map_err(|_| Ctap1StatusCode::SW_WRONG_DATA)?;
         let user_presence = if flags == Ctap1Flags::EnforceUpAndSign {
             Ctap1Command::USER_PRESENCE_INDICATOR_BYTE
         } else {
@@ -375,9 +373,9 @@ mod test {
     use super::super::TOUCH_TIMEOUT_MS;
     use super::super::U2F_VERSION_STRING;
     use super::super::data_formats::CredentialProtectionPolicy;
+    use super::super::global_signature_counter;
     use super::*;
     use crate::api::crypto::sha256::Sha256;
-    use crate::api::customization::Customization;
     use crate::api::key_store::CBOR_CREDENTIAL_ID_SIZE;
     #[cfg(feature = "config_command")]
     use crate::ctap::config_command;
@@ -489,7 +487,7 @@ mod test {
                 cred_blob: None,
             })
             .unwrap();
-        let counter = env.persist().global_signature_counter().unwrap();
+        let counter = global_signature_counter(&mut env).unwrap();
         assert!(!state.u2f_up_state.consume_up(&mut env));
         state.u2f_up_state.grant_up(&mut env);
         for flags in [
@@ -503,7 +501,7 @@ mod test {
                 Err(Ctap1StatusCode::SW_WRONG_DATA)
             );
         }
-        assert_eq!(env.persist().global_signature_counter().unwrap(), counter);
+        assert_eq!(global_signature_counter(&mut env).unwrap(), counter);
         assert!(state.u2f_up_state.consume_up(&mut env));
     }
 
@@ -740,12 +738,11 @@ mod test {
         assert_eq!(response, Err(Ctap1StatusCode::SW_WRONG_DATA));
     }
 
-    fn check_signature_counter(env: &mut impl Env, response: &[u8; 4], signature_counter: u32) {
-        if env.customization().use_signature_counter() {
-            assert_eq!(u32::from_be_bytes(*response), signature_counter);
-        } else {
-            assert_eq!(response, &[0x00, 0x00, 0x00, 0x00]);
-        }
+    fn check_signature_counter(env: &mut impl Env, response: &[u8; 4]) {
+        assert_eq!(
+            u32::from_be_bytes(*response),
+            global_signature_counter(env).unwrap()
+        );
     }
 
     #[test]
@@ -763,12 +760,7 @@ mod test {
         ctap_state.u2f_up_state.grant_up(&mut env);
         let response = Ctap1Command::process_command(&mut env, &message, &mut ctap_state).unwrap();
         assert_eq!(response[0], 0x01);
-        let global_signature_counter = env.persist().global_signature_counter().unwrap();
-        check_signature_counter(
-            &mut env,
-            array_ref!(response, 1, 4),
-            global_signature_counter,
-        );
+        check_signature_counter(&mut env, array_ref!(response, 1, 4));
     }
 
     #[test]
@@ -788,12 +780,7 @@ mod test {
         env.clock().advance(TOUCH_TIMEOUT_MS);
         let response = Ctap1Command::process_command(&mut env, &message, &mut ctap_state).unwrap();
         assert_eq!(response[0], 0x00);
-        let global_signature_counter = env.persist().global_signature_counter().unwrap();
-        check_signature_counter(
-            &mut env,
-            array_ref!(response, 1, 4),
-            global_signature_counter,
-        );
+        check_signature_counter(&mut env, array_ref!(response, 1, 4));
     }
 
     #[test]
@@ -812,12 +799,7 @@ mod test {
         ctap_state.u2f_up_state.grant_up(&mut env);
         let response = Ctap1Command::process_command(&mut env, &message, &mut ctap_state).unwrap();
         assert_eq!(response[0], 0x01);
-        let global_signature_counter = env.persist().global_signature_counter().unwrap();
-        check_signature_counter(
-            &mut env,
-            array_ref!(response, 1, 4),
-            global_signature_counter,
-        );
+        assert_eq!(&response[1..5], &[0x00, 0x00, 0x00, 0x00]);
     }
 
     #[test]

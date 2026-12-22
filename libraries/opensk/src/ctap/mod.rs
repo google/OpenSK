@@ -3546,7 +3546,7 @@ mod test {
         );
 
         let client_pin_params = AuthenticatorClientPinParameters {
-            pin_uv_auth_protocol,
+            pin_uv_auth_protocol: Some(pin_uv_auth_protocol),
             sub_command: ClientPinSubCommand::GetKeyAgreement,
             key_agreement: None,
             pin_uv_auth_param: None,
@@ -3600,7 +3600,7 @@ mod test {
         );
 
         let client_pin_params = AuthenticatorClientPinParameters {
-            pin_uv_auth_protocol,
+            pin_uv_auth_protocol: Some(pin_uv_auth_protocol),
             sub_command: ClientPinSubCommand::GetKeyAgreement,
             key_agreement: None,
             pin_uv_auth_param: None,

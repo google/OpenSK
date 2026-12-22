@@ -163,9 +163,10 @@ impl<E: Env> ClientPin<E> {
         }
     }
 
-    /// Checks if a PIN UV token is in use.
+    /// Updates running timers, triggers timeout events, and checks if a PIN UV token is in use.
     pub fn has_token(&mut self, env: &mut E) -> bool {
-        self.update_timeouts(env);
+        self.pin_uv_auth_token_state
+            .pin_uv_auth_token_usage_timer_observer(env);
         self.pin_uv_auth_token_state.is_in_use()
     }
 
@@ -671,12 +672,6 @@ impl<E: Env> ClientPin<E> {
         self.pin_uv_auth_token_state.clear_user_verified_flag();
         self.pin_uv_auth_token_state
             .clear_pin_uv_auth_token_permissions_except_lbw();
-    }
-
-    /// Updates the running timers, triggers timeout events.
-    pub fn update_timeouts(&mut self, env: &mut E) {
-        self.pin_uv_auth_token_state
-            .pin_uv_auth_token_usage_timer_observer(env);
     }
 
     /// Returns if user presence is cached for use of the pinUvAuthToken.
@@ -2074,7 +2069,7 @@ mod test {
     }
 
     #[test]
-    fn test_update_timeouts() {
+    fn test_has_token() {
         let (mut client_pin, mut params) = create_client_pin_and_parameters(
             PinUvAuthProtocol::V2,
             ClientPinSubCommand::GetPinUvAuthTokenUsingPinWithPermissions,
@@ -2115,7 +2110,7 @@ mod test {
         assert!(client_pin.has_token(&mut env));
 
         env.clock().advance(30001);
-        client_pin.update_timeouts(&mut env);
+        assert!(!client_pin.has_token(&mut env));
         for permission in all::<PinPermission>() {
             assert_eq!(
                 client_pin
@@ -2130,7 +2125,6 @@ mod test {
                 .has_permissions_rp_id("example.com"),
             Err(Ctap2StatusCode::CTAP2_ERR_PIN_AUTH_INVALID)
         );
-        assert!(!client_pin.has_token(&mut env));
     }
 
     #[test]

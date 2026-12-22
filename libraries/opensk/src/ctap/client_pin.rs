@@ -1450,6 +1450,38 @@ mod test {
         test_helper_process_get_uv_retries(PinUvAuthProtocol::V2);
     }
 
+    #[test]
+    #[cfg(feature = "fingerprint")]
+    fn test_process_get_uv_retries_zero_after_pin_blocked_uv_attempt() {
+        let mut env = TestEnv::default();
+        env.create_fingerprint().unwrap();
+        env.persist().set_pin(&[0x88; 16], 4).unwrap();
+        for _ in 0..env.customization().max_pin_retries() {
+            env.persist().decr_pin_retries().unwrap();
+        }
+
+        assert_eq!(
+            perform_built_in_uv(&mut env, DUMMY_CHANNEL, false),
+            Err(Ctap2StatusCode::CTAP2_ERR_UV_BLOCKED)
+        );
+
+        let (mut client_pin, params) = create_client_pin_and_parameters(
+            PinUvAuthProtocol::V2,
+            ClientPinSubCommand::GetUvRetries,
+        );
+        let expected_response = Some(AuthenticatorClientPinResponse {
+            key_agreement: None,
+            pin_uv_auth_token: None,
+            retries: None,
+            power_cycle_state: None,
+            uv_retries: Some(0),
+        });
+        assert_eq!(
+            client_pin.process_command(&mut env, params, DUMMY_CHANNEL),
+            Ok(ResponseData::AuthenticatorClientPin(expected_response))
+        );
+    }
+
     fn test_helper_process_get_pin_uv_auth_token_using_pin_with_permissions(
         pin_uv_auth_protocol: PinUvAuthProtocol,
     ) {

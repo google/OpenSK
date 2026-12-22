@@ -35,10 +35,16 @@ pub struct LargeBlobState {
     buffer: Vec<u8>,
     expected_length: usize,
     expected_next_offset: usize,
+    uses_token: bool,
 }
 
 /// Implements the logic for the AuthenticatorLargeBlobs command and keeps its state.
 impl LargeBlobState {
+    /// Returns whether an active write transfer was authenticated with a pinUvAuthToken.
+    pub fn uses_token(&self) -> bool {
+        self.uses_token
+    }
+
     /// Process the large blob command.
     pub fn process_command<E: Env>(
         &mut self,
@@ -89,7 +95,7 @@ impl LargeBlobState {
                 }
                 self.expected_length
             };
-            if has_user_verification(env)? || has_always_uv(env)? {
+            let uses_token = if has_user_verification(env)? || has_always_uv(env)? {
                 let pin_uv_auth_param =
                     pin_uv_auth_param.ok_or(Ctap2StatusCode::CTAP2_ERR_PUAT_REQUIRED)?;
                 let pin_uv_auth_protocol =
@@ -107,7 +113,10 @@ impl LargeBlobState {
                     pin_uv_auth_protocol,
                 )?;
                 client_pin.has_permission(PinPermission::LargeBlobWrite)?;
-            }
+                true
+            } else {
+                false
+            };
             if offset.saturating_add(set.len()) > expected_length {
                 return Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER);
             }
@@ -115,6 +124,7 @@ impl LargeBlobState {
                 self.buffer = env.persist().init_large_blob(expected_length)?;
                 self.expected_length = expected_length;
                 self.expected_next_offset = 0;
+                self.uses_token = uses_token;
             }
             let received_length = set.len();
             env.persist()
@@ -125,6 +135,7 @@ impl LargeBlobState {
                 let expected_length = self.expected_length;
                 self.expected_length = 0;
                 self.expected_next_offset = 0;
+                self.uses_token = false;
                 const CHUNK_SIZE: usize = 1024;
                 let mut hash = Sha::<E>::new();
                 let buffer_hash_index = expected_length.saturating_sub(TRUNCATED_HASH_LEN);

@@ -24,7 +24,7 @@ use alloc::string::String;
 /// This usage time limit is correct for USB, BLE, and internal.
 /// NFC only allows 19.8 seconds.
 /// TODO(#15) multiplex over transports, add NFC
-const INITIAL_USAGE_TIME_LIMIT_MS: usize = 30000;
+pub(crate) const INITIAL_USAGE_TIME_LIMIT_MS: usize = 30000;
 
 /// Implements pinUvAuthToken state from section 6.5.2.1.
 ///

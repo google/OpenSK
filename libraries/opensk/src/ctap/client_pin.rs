@@ -261,12 +261,12 @@ impl<E: Env> ClientPin<E> {
 
     fn process_get_key_agreement(
         &self,
+        env: &impl Env,
         client_pin_params: AuthenticatorClientPinParameters,
     ) -> CtapResult<AuthenticatorClientPinResponse> {
-        let key_agreement = Some(
-            self.get_pin_protocol(client_pin_params.pin_uv_auth_protocol)
-                .get_public_key(),
-        );
+        let pin_uv_auth_protocol = ok_or_missing(client_pin_params.pin_uv_auth_protocol)?;
+        check_pin_uv_auth_protocol(env, pin_uv_auth_protocol)?;
+        let key_agreement = Some(self.get_pin_protocol(pin_uv_auth_protocol).get_public_key());
         Ok(AuthenticatorClientPinResponse {
             key_agreement,
             pin_uv_auth_token: None,
@@ -288,9 +288,11 @@ impl<E: Env> ClientPin<E> {
             new_pin_enc,
             ..
         } = client_pin_params;
+        let pin_uv_auth_protocol = ok_or_missing(pin_uv_auth_protocol)?;
         let key_agreement = ok_or_missing(key_agreement)?;
         let pin_uv_auth_param = ok_or_missing(pin_uv_auth_param)?;
         let new_pin_enc = ok_or_missing(new_pin_enc)?;
+        check_pin_uv_auth_protocol(env, pin_uv_auth_protocol)?;
 
         if env.key_store().has_pin()? {
             return Err(Ctap2StatusCode::CTAP2_ERR_PIN_AUTH_INVALID);
@@ -316,10 +318,12 @@ impl<E: Env> ClientPin<E> {
             pin_hash_enc,
             ..
         } = client_pin_params;
+        let pin_uv_auth_protocol = ok_or_missing(pin_uv_auth_protocol)?;
         let key_agreement = ok_or_missing(key_agreement)?;
         let pin_uv_auth_param = ok_or_missing(pin_uv_auth_param)?;
         let new_pin_enc = ok_or_missing(new_pin_enc)?;
         let pin_hash_enc = ok_or_missing(pin_hash_enc)?;
+        check_pin_uv_auth_protocol(env, pin_uv_auth_protocol)?;
 
         if pin_retries(env)? == 0 {
             return Err(Ctap2StatusCode::CTAP2_ERR_PIN_BLOCKED);
@@ -348,8 +352,10 @@ impl<E: Env> ClientPin<E> {
             permissions_rp_id,
             ..
         } = client_pin_params;
+        let pin_uv_auth_protocol = ok_or_missing(pin_uv_auth_protocol)?;
         let key_agreement = ok_or_missing(key_agreement)?;
         let pin_hash_enc = ok_or_missing(pin_hash_enc)?;
+        check_pin_uv_auth_protocol(env, pin_uv_auth_protocol)?;
         if permissions.is_some() || permissions_rp_id.is_some() {
             return Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER);
         }
@@ -397,8 +403,10 @@ impl<E: Env> ClientPin<E> {
             permissions_rp_id,
             ..
         } = client_pin_params;
+        let pin_uv_auth_protocol = ok_or_missing(pin_uv_auth_protocol)?;
         let key_agreement = ok_or_missing(key_agreement)?;
-        let permissions = permissions.ok_or(Ctap2StatusCode::CTAP2_ERR_MISSING_PARAMETER)?;
+        let permissions = ok_or_missing(permissions)?;
+        check_pin_uv_auth_protocol(env, pin_uv_auth_protocol)?;
 
         if permissions == 0 {
             return Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER);
@@ -480,11 +488,16 @@ impl<E: Env> ClientPin<E> {
         env: &mut E,
         mut client_pin_params: AuthenticatorClientPinParameters,
     ) -> CtapResult<AuthenticatorClientPinResponse> {
+        let pin_uv_auth_protocol = ok_or_missing(client_pin_params.pin_uv_auth_protocol)?;
         // Mutating client_pin_params is just an optimization to move it into
         // process_get_pin_token, without cloning permissions_rp_id here.
         // getPinToken requires permissions* to be None.
         let permissions = ok_or_missing(client_pin_params.permissions.take())?;
         let permissions_rp_id = client_pin_params.permissions_rp_id.take();
+        if client_pin_params.key_agreement.is_none() || client_pin_params.pin_hash_enc.is_none() {
+            return Err(Ctap2StatusCode::CTAP2_ERR_MISSING_PARAMETER);
+        }
+        check_pin_uv_auth_protocol(env, pin_uv_auth_protocol)?;
 
         if permissions == 0 {
             return Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER);
@@ -520,11 +533,10 @@ impl<E: Env> ClientPin<E> {
         client_pin_params: AuthenticatorClientPinParameters,
         channel: Channel,
     ) -> CtapResult<ResponseData> {
-        check_pin_uv_auth_protocol(env, client_pin_params.pin_uv_auth_protocol)?;
         let response = match client_pin_params.sub_command {
             ClientPinSubCommand::GetPinRetries => Some(self.process_get_pin_retries(env)?),
             ClientPinSubCommand::GetKeyAgreement => {
-                Some(self.process_get_key_agreement(client_pin_params)?)
+                Some(self.process_get_key_agreement(env, client_pin_params)?)
             }
             ClientPinSubCommand::SetPin => {
                 self.process_set_pin(env, client_pin_params)?;
@@ -835,7 +847,7 @@ mod test {
             _ => (None, None),
         };
         let params = AuthenticatorClientPinParameters {
-            pin_uv_auth_protocol,
+            pin_uv_auth_protocol: Some(pin_uv_auth_protocol),
             sub_command,
             key_agreement: Some(
                 client_pin
@@ -1076,6 +1088,38 @@ mod test {
         test_helper_process_get_pin_retries(PinUvAuthProtocol::V2);
     }
 
+    #[test]
+    fn test_process_get_pin_retries_without_protocol_or_with_disallowed_v1() {
+        let mut env = TestEnv::default();
+        env.customization_mut().set_allows_pin_protocol_v1(false);
+        let mut client_pin = ClientPin::<TestEnv>::new(&mut env);
+        let retries = pin_retries(&mut env).unwrap() as u64;
+
+        for protocol in [None, Some(PinUvAuthProtocol::V1)] {
+            let params = AuthenticatorClientPinParameters {
+                pin_uv_auth_protocol: protocol,
+                sub_command: ClientPinSubCommand::GetPinRetries,
+                key_agreement: None,
+                pin_uv_auth_param: None,
+                new_pin_enc: None,
+                pin_hash_enc: None,
+                permissions: None,
+                permissions_rp_id: None,
+            };
+            let expected_response = Some(AuthenticatorClientPinResponse {
+                key_agreement: None,
+                pin_uv_auth_token: None,
+                retries: Some(retries),
+                power_cycle_state: Some(false),
+                uv_retries: None,
+            });
+            assert_eq!(
+                client_pin.process_command(&mut env, params, DUMMY_CHANNEL),
+                Ok(ResponseData::AuthenticatorClientPin(expected_response))
+            );
+        }
+    }
+
     fn test_helper_process_get_key_agreement(pin_uv_auth_protocol: PinUvAuthProtocol) {
         let (mut client_pin, params) = create_client_pin_and_parameters(
             pin_uv_auth_protocol,
@@ -1144,10 +1188,7 @@ mod test {
             create_client_pin_and_parameters(pin_uv_auth_protocol, ClientPinSubCommand::ChangePin);
         let shared_secret = client_pin
             .get_pin_protocol(pin_uv_auth_protocol)
-            .decapsulate(
-                params.key_agreement.clone().unwrap(),
-                params.pin_uv_auth_protocol,
-            )
+            .decapsulate(params.key_agreement.clone().unwrap(), pin_uv_auth_protocol)
             .unwrap();
         let mut env = TestEnv::default();
         set_standard_pin(&mut env);
@@ -1193,10 +1234,7 @@ mod test {
             create_client_pin_and_parameters(pin_uv_auth_protocol, ClientPinSubCommand::ChangePin);
         let shared_secret = client_pin
             .get_pin_protocol(pin_uv_auth_protocol)
-            .decapsulate(
-                params.key_agreement.clone().unwrap(),
-                params.pin_uv_auth_protocol,
-            )
+            .decapsulate(params.key_agreement.clone().unwrap(), pin_uv_auth_protocol)
             .unwrap();
         let mut env = TestEnv::default();
         set_standard_pin(&mut env);
@@ -1246,10 +1284,7 @@ mod test {
         );
         let shared_secret = client_pin
             .get_pin_protocol(pin_uv_auth_protocol)
-            .decapsulate(
-                params.key_agreement.clone().unwrap(),
-                params.pin_uv_auth_protocol,
-            )
+            .decapsulate(params.key_agreement.clone().unwrap(), pin_uv_auth_protocol)
             .unwrap();
         let mut env = TestEnv::default();
         set_standard_pin(&mut env);
@@ -1344,10 +1379,7 @@ mod test {
         );
         let shared_secret = client_pin
             .get_pin_protocol(pin_uv_auth_protocol)
-            .decapsulate(
-                params.key_agreement.clone().unwrap(),
-                params.pin_uv_auth_protocol,
-            )
+            .decapsulate(params.key_agreement.clone().unwrap(), pin_uv_auth_protocol)
             .unwrap();
         let mut env = TestEnv::default();
         set_standard_pin(&mut env);
@@ -1450,6 +1482,111 @@ mod test {
         test_helper_process_get_uv_retries(PinUvAuthProtocol::V2);
     }
 
+    #[test]
+    #[cfg(feature = "fingerprint")]
+    fn test_process_get_uv_retries_without_protocol_or_with_disallowed_v1() {
+        let mut env = TestEnv::default();
+        env.customization_mut().set_allows_pin_protocol_v1(false);
+        let mut client_pin = ClientPin::<TestEnv>::new(&mut env);
+        let retries = uv_retries(&mut env).unwrap() as u64;
+
+        for protocol in [None, Some(PinUvAuthProtocol::V1)] {
+            let params = AuthenticatorClientPinParameters {
+                pin_uv_auth_protocol: protocol,
+                sub_command: ClientPinSubCommand::GetUvRetries,
+                key_agreement: None,
+                pin_uv_auth_param: None,
+                new_pin_enc: None,
+                pin_hash_enc: None,
+                permissions: None,
+                permissions_rp_id: None,
+            };
+            let expected_response = Some(AuthenticatorClientPinResponse {
+                key_agreement: None,
+                pin_uv_auth_token: None,
+                retries: None,
+                power_cycle_state: None,
+                uv_retries: Some(retries),
+            });
+            assert_eq!(
+                client_pin.process_command(&mut env, params, DUMMY_CHANNEL),
+                Ok(ResponseData::AuthenticatorClientPin(expected_response))
+            );
+        }
+    }
+
+    #[test]
+    fn test_process_client_pin_missing_protocol() {
+        let mut env = TestEnv::default();
+        let subcommands = [
+            ClientPinSubCommand::GetKeyAgreement,
+            ClientPinSubCommand::SetPin,
+            ClientPinSubCommand::ChangePin,
+            ClientPinSubCommand::GetPinToken,
+            ClientPinSubCommand::GetPinUvAuthTokenUsingPinWithPermissions,
+            #[cfg(feature = "fingerprint")]
+            ClientPinSubCommand::GetPinUvAuthTokenUsingUvWithPermissions,
+        ];
+        for sub_command in subcommands {
+            let (mut client_pin, mut params) =
+                create_client_pin_and_parameters(PinUvAuthProtocol::V2, sub_command);
+            params.pin_uv_auth_protocol = None;
+            assert_eq!(
+                client_pin.process_command(&mut env, params, DUMMY_CHANNEL),
+                Err(Ctap2StatusCode::CTAP2_ERR_MISSING_PARAMETER)
+            );
+        }
+    }
+
+    #[test]
+    fn test_process_client_pin_missing_param_checked_before_disallowed_v1() {
+        let mut env = TestEnv::default();
+        env.customization_mut().set_allows_pin_protocol_v1(false);
+
+        let subcommands = [
+            ClientPinSubCommand::SetPin,
+            ClientPinSubCommand::ChangePin,
+            ClientPinSubCommand::GetPinToken,
+            ClientPinSubCommand::GetPinUvAuthTokenUsingPinWithPermissions,
+            #[cfg(feature = "fingerprint")]
+            ClientPinSubCommand::GetPinUvAuthTokenUsingUvWithPermissions,
+        ];
+        for sub_command in subcommands {
+            let (mut client_pin, params) =
+                create_client_pin_and_parameters(PinUvAuthProtocol::V1, sub_command);
+            // Missing mandatory key_agreement must take precedence over disallowed V1.
+            let mut missing_key = params.clone();
+            missing_key.key_agreement = None;
+            assert_eq!(
+                client_pin.process_command(&mut env, missing_key, DUMMY_CHANNEL),
+                Err(Ctap2StatusCode::CTAP2_ERR_MISSING_PARAMETER)
+            );
+            // With all mandatory parameters present, disallowed V1 returns INVALID_PARAMETER.
+            assert_eq!(
+                client_pin.process_command(&mut env, params, DUMMY_CHANNEL),
+                Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER)
+            );
+        }
+
+        #[cfg(not(feature = "fingerprint"))]
+        for sub_command in [
+            ClientPinSubCommand::GetUvRetries,
+            ClientPinSubCommand::GetPinUvAuthTokenUsingUvWithPermissions,
+        ] {
+            let (mut client_pin, mut params) =
+                create_client_pin_and_parameters(PinUvAuthProtocol::V1, sub_command);
+            assert_eq!(
+                client_pin.process_command(&mut env, params.clone(), DUMMY_CHANNEL),
+                Err(Ctap2StatusCode::CTAP2_ERR_INVALID_SUBCOMMAND)
+            );
+            params.pin_uv_auth_protocol = None;
+            assert_eq!(
+                client_pin.process_command(&mut env, params, DUMMY_CHANNEL),
+                Err(Ctap2StatusCode::CTAP2_ERR_INVALID_SUBCOMMAND)
+            );
+        }
+    }
+
     fn test_helper_process_get_pin_uv_auth_token_using_pin_with_permissions(
         pin_uv_auth_protocol: PinUvAuthProtocol,
     ) {
@@ -1459,10 +1596,7 @@ mod test {
         );
         let shared_secret = client_pin
             .get_pin_protocol(pin_uv_auth_protocol)
-            .decapsulate(
-                params.key_agreement.clone().unwrap(),
-                params.pin_uv_auth_protocol,
-            )
+            .decapsulate(params.key_agreement.clone().unwrap(), pin_uv_auth_protocol)
             .unwrap();
         let mut env = TestEnv::default();
         set_standard_pin(&mut env);

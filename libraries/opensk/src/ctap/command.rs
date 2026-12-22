@@ -333,7 +333,7 @@ impl TryFrom<cbor::Value> for AuthenticatorGetAssertionParameters {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "fuzz", derive(Arbitrary))]
 pub struct AuthenticatorClientPinParameters {
-    pub pin_uv_auth_protocol: PinUvAuthProtocol,
+    pub pin_uv_auth_protocol: Option<PinUvAuthProtocol>,
     pub sub_command: ClientPinSubCommand,
     pub key_agreement: Option<CoseKey>,
     pub pin_uv_auth_param: Option<Vec<u8>>,
@@ -360,8 +360,9 @@ impl TryFrom<cbor::Value> for AuthenticatorClientPinParameters {
             } = extract_map(cbor_value)?;
         }
 
-        let pin_uv_auth_protocol =
-            PinUvAuthProtocol::try_from(ok_or_missing(pin_uv_auth_protocol)?)?;
+        let pin_uv_auth_protocol = pin_uv_auth_protocol
+            .map(PinUvAuthProtocol::try_from)
+            .transpose()?;
         let sub_command = ClientPinSubCommand::try_from(ok_or_missing(sub_command)?)?;
         let key_agreement = key_agreement.map(CoseKey::try_from).transpose()?;
         let pin_uv_auth_param = pin_uv_auth_param.map(extract_byte_string).transpose()?;
@@ -875,7 +876,7 @@ mod test {
             AuthenticatorClientPinParameters::try_from(cbor_value).unwrap();
 
         let expected_client_pin_parameters = AuthenticatorClientPinParameters {
-            pin_uv_auth_protocol: PinUvAuthProtocol::V1,
+            pin_uv_auth_protocol: Some(PinUvAuthProtocol::V1),
             sub_command: ClientPinSubCommand::GetPinRetries,
             key_agreement: Some(cose_key),
             pin_uv_auth_param: Some(vec![0xBB]),
@@ -888,6 +889,30 @@ mod test {
             returned_client_pin_parameters,
             expected_client_pin_parameters
         );
+    }
+
+    #[test]
+    fn test_from_cbor_client_pin_parameters_without_protocol() {
+        for sub_command in [
+            ClientPinSubCommand::GetPinRetries,
+            ClientPinSubCommand::GetUvRetries,
+        ] {
+            let cbor_value = cbor_map! {
+                0x02 => sub_command.clone(),
+            };
+            let returned = AuthenticatorClientPinParameters::try_from(cbor_value).unwrap();
+            let expected = AuthenticatorClientPinParameters {
+                pin_uv_auth_protocol: None,
+                sub_command,
+                key_agreement: None,
+                pin_uv_auth_param: None,
+                new_pin_enc: None,
+                pin_hash_enc: None,
+                permissions: None,
+                permissions_rp_id: None,
+            };
+            assert_eq!(returned, expected);
+        }
     }
 
     #[test]

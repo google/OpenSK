@@ -241,12 +241,6 @@ pub trait Persist {
         self.remove(keys::UV_FAILS)
     }
 
-    /// Blocks further UV attempts by setting remaining UV retries to zero.
-    #[cfg(feature = "fingerprint")]
-    fn block_uv_retries(&mut self) -> CtapResult<()> {
-        self.insert(keys::UV_FAILS, &[u8::MAX])
-    }
-
     /// Returns the number of internal UV operations since the last PIN entry.
     #[cfg(feature = "fingerprint")]
     fn uv_count_since_last_pin_entry(&self) -> CtapResult<u32> {
@@ -726,10 +720,6 @@ mod test {
         assert_eq!(persist.incr_uv_retries(), Ok(()));
         assert_eq!(persist.uv_fails().unwrap(), 0);
         assert_eq!(persist.incr_uv_retries(), Ok(()));
-        assert_eq!(persist.uv_fails().unwrap(), 0);
-        assert_eq!(persist.block_uv_retries(), Ok(()));
-        assert_eq!(persist.uv_fails().unwrap(), u8::MAX);
-        assert_eq!(persist.reset_uv_retries(), Ok(()));
         assert_eq!(persist.uv_fails().unwrap(), 0);
     }
 

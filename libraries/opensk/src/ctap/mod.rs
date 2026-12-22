@@ -1522,7 +1522,7 @@ impl<E: Env> CtapState<E> {
             (String::from("largeBlobs"), true),
             #[cfg(feature = "config_command")]
             (String::from("authnrCfg"), true),
-            #[cfg(feature = "config_command")]
+            #[cfg(all(feature = "config_command", feature = "fingerprint"))]
             (String::from("uvAcfg"), true),
             (String::from("credMgmt"), true),
             #[cfg(feature = "config_command")]
@@ -1771,7 +1771,7 @@ mod test {
                 "rk" => true,
                 "up" => true,
                 "uv" => cfg!(feature = "fingerprint").then_some(false),
-                "uvAcfg" => cfg!(feature = "config_command").then_some(true),
+                "uvAcfg" => cfg!(all(feature = "config_command", feature = "fingerprint")).then_some(true),
                 "alwaysUv" => false,
                 "credMgmt" => true,
                 "authnrCfg" => cfg!(feature = "config_command").then_some(true),

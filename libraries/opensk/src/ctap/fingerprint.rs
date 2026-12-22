@@ -133,6 +133,9 @@ impl From<TemplateInfo> for cbor::Value {
 
 /// Returns the number of remaining UV retries.
 pub(super) fn uv_retries(env: &mut impl Env) -> CtapResult<u8> {
+    if env.key_store().has_pin()? && pin_retries(env)? == 0 {
+        return Ok(0);
+    }
     Ok(env
         .customization()
         .max_uv_retries()
@@ -148,7 +151,7 @@ pub fn perform_built_in_uv<E: Env>(
     if env.fingerprint().list_enrollments()?.is_empty() {
         return Err(Ctap2StatusCode::CTAP2_ERR_NOT_ALLOWED);
     }
-    if (env.key_store().has_pin()? && pin_retries(env)? == 0) || uv_retries(env)? == 0 {
+    if uv_retries(env)? == 0 {
         return Err(Ctap2StatusCode::CTAP2_ERR_UV_BLOCKED);
     }
     env.fingerprint().check_fingerprint_init()?;
@@ -947,13 +950,35 @@ mod test {
         let mut env = TestEnv::default();
         env.create_fingerprint().unwrap();
         env.persist().set_pin(&[0x88; 16], 4).unwrap();
-        while pin_retries(&mut env).unwrap() > 0 {
+        while pin_retries(&mut env).unwrap() > 1 {
             env.persist().decr_pin_retries().unwrap();
         }
-        assert!(uv_retries(&mut env).unwrap() > 0);
+        assert_eq!(pin_retries(&mut env), Ok(1));
+        assert_eq!(
+            uv_retries(&mut env),
+            Ok(env.customization().max_uv_retries())
+        );
+        assert_eq!(perform_built_in_uv(&mut env, DUMMY_CHANNEL, false), Ok(()));
+
+        env.persist().decr_pin_retries().unwrap();
+        assert_eq!(pin_retries(&mut env), Ok(0));
+        assert_eq!(env.persist().uv_fails(), Ok(0));
+        assert_eq!(uv_retries(&mut env), Ok(0));
         assert_eq!(
             perform_built_in_uv(&mut env, DUMMY_CHANNEL, false),
             Err(Ctap2StatusCode::CTAP2_ERR_UV_BLOCKED)
+        );
+        assert_eq!(
+            perform_built_in_uv(&mut env, DUMMY_CHANNEL, true),
+            Err(Ctap2StatusCode::CTAP2_ERR_UV_BLOCKED)
+        );
+        assert_eq!(uv_retries(&mut env), Ok(0));
+
+        // Reset restores UV retries.
+        reset(&mut env).unwrap();
+        assert_eq!(
+            uv_retries(&mut env),
+            Ok(env.customization().max_uv_retries())
         );
     }
 
@@ -1071,6 +1096,24 @@ mod test {
         assert_eq!(uv_retries(&mut env), Ok(0));
 
         env.persist().reset_uv_retries().unwrap();
+        assert_eq!(
+            uv_retries(&mut env),
+            Ok(env.customization().max_uv_retries())
+        );
+
+        // Exhausted PIN retries only block UV when a PIN is set.
+        while pin_retries(&mut env).unwrap() > 0 {
+            env.persist().decr_pin_retries().unwrap();
+        }
+        assert_eq!(
+            uv_retries(&mut env),
+            Ok(env.customization().max_uv_retries())
+        );
+
+        env.persist().set_pin(&[0x88; 16], 4).unwrap();
+        assert_eq!(uv_retries(&mut env), Ok(0));
+
+        reset(&mut env).unwrap();
         assert_eq!(
             uv_retries(&mut env),
             Ok(env.customization().max_uv_retries())

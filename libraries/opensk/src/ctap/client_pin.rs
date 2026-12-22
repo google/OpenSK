@@ -1450,6 +1450,82 @@ mod test {
         test_helper_process_get_uv_retries(PinUvAuthProtocol::V2);
     }
 
+    #[test]
+    #[cfg(feature = "fingerprint")]
+    fn test_process_get_uv_retries_zero_when_pin_blocked() {
+        let mut env = TestEnv::default();
+        env.create_fingerprint().unwrap();
+        set_standard_pin(&mut env);
+
+        let max_pin_retries = env.customization().max_pin_retries();
+        let max_uv_retries = env.customization().max_uv_retries();
+        let (mut client_pin, mut pin_params) = create_client_pin_and_parameters(
+            PinUvAuthProtocol::V2,
+            ClientPinSubCommand::GetPinToken,
+        );
+        pin_params.pin_hash_enc = Some(vec![0xEE; 16]);
+        let (_, uv_retries_params) = create_client_pin_and_parameters(
+            PinUvAuthProtocol::V2,
+            ClientPinSubCommand::GetUvRetries,
+        );
+        let expected_uv_retries = |retries| {
+            Ok(ResponseData::AuthenticatorClientPin(Some(
+                AuthenticatorClientPinResponse {
+                    key_agreement: None,
+                    pin_uv_auth_token: None,
+                    retries: None,
+                    power_cycle_state: None,
+                    uv_retries: Some(retries),
+                },
+            )))
+        };
+
+        assert_eq!(
+            client_pin.process_command(&mut env, uv_retries_params.clone(), DUMMY_CHANNEL),
+            expected_uv_retries(max_uv_retries as u64)
+        );
+
+        for attempt in 1..=max_pin_retries {
+            let expected_err = if attempt == max_pin_retries {
+                Ctap2StatusCode::CTAP2_ERR_PIN_BLOCKED
+            } else if attempt % 3 == 0 {
+                Ctap2StatusCode::CTAP2_ERR_PIN_AUTH_BLOCKED
+            } else {
+                Ctap2StatusCode::CTAP2_ERR_PIN_INVALID
+            };
+            assert_eq!(
+                client_pin.process_command(&mut env, pin_params.clone(), DUMMY_CHANNEL),
+                Err(expected_err)
+            );
+            if expected_err == Ctap2StatusCode::CTAP2_ERR_PIN_AUTH_BLOCKED {
+                // Simulate a power cycle to clear consecutive_pin_mismatches.
+                (client_pin, pin_params) = create_client_pin_and_parameters(
+                    PinUvAuthProtocol::V2,
+                    ClientPinSubCommand::GetPinToken,
+                );
+                pin_params.pin_hash_enc = Some(vec![0xEE; 16]);
+            }
+            let expected = if attempt == max_pin_retries {
+                0
+            } else {
+                max_uv_retries as u64
+            };
+            assert_eq!(
+                client_pin.process_command(&mut env, uv_retries_params.clone(), DUMMY_CHANNEL),
+                expected_uv_retries(expected)
+            );
+        }
+
+        assert_eq!(
+            perform_built_in_uv(&mut env, DUMMY_CHANNEL, false),
+            Err(Ctap2StatusCode::CTAP2_ERR_UV_BLOCKED)
+        );
+        assert_eq!(
+            client_pin.process_command(&mut env, uv_retries_params, DUMMY_CHANNEL),
+            expected_uv_retries(0)
+        );
+    }
+
     fn test_helper_process_get_pin_uv_auth_token_using_pin_with_permissions(
         pin_uv_auth_protocol: PinUvAuthProtocol,
     ) {

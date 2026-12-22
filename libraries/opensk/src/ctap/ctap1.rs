@@ -797,6 +797,30 @@ mod test {
     }
 
     #[test]
+    fn test_process_authenticate_disabled_signature_counter() {
+        let mut env = TestEnv::default();
+        env.customization_mut().set_use_signature_counter(false);
+        env.user_presence()
+            .set(|| panic!("Unexpected user presence check in CTAP1"));
+        let mut ctap_state = CtapState::new(&mut env);
+
+        let (key_handle, application) = create_wrapped_credential(&mut env);
+        let message =
+            create_authenticate_message(&application, Ctap1Flags::EnforceUpAndSign, &key_handle);
+
+        ctap_state.u2f_up_state.consume_up(&mut env);
+        ctap_state.u2f_up_state.grant_up(&mut env);
+        let response = Ctap1Command::process_command(&mut env, &message, &mut ctap_state).unwrap();
+        assert_eq!(response[0], 0x01);
+        let global_signature_counter = env.persist().global_signature_counter().unwrap();
+        check_signature_counter(
+            &mut env,
+            array_ref!(response, 1, 4),
+            global_signature_counter,
+        );
+    }
+
+    #[test]
     fn test_process_authenticate_bad_key_handle() {
         let application = [0x0A; 32];
         let key_handle = vec![0x00; CBOR_CREDENTIAL_ID_SIZE];

@@ -1637,13 +1637,15 @@ impl<E: Env> CtapState<E> {
         let mut auth_data = vec![];
         auth_data.extend(rp_id_hash);
         auth_data.push(flag_byte);
-        // The global counter is only increased if use_signature_counter() is true.
-        // It uses a big-endian representation.
+        // If signature counters are disabled, CTAP 2.1 / WebAuthn require a constant 0.
+        // Otherwise, emit the global counter in big-endian representation.
+        let counter = if env.customization().use_signature_counter() {
+            env.persist().global_signature_counter()?
+        } else {
+            0
+        };
         let mut signature_counter = [0u8; 4];
-        BigEndian::write_u32(
-            &mut signature_counter,
-            env.persist().global_signature_counter()?,
-        );
+        BigEndian::write_u32(&mut signature_counter, counter);
         auth_data.extend(&signature_counter);
         Ok(auth_data)
     }
@@ -1701,7 +1703,11 @@ mod test {
         expected_extension_cbor: &[u8],
     ) {
         let expected_aaguid = env.persist().aaguid().unwrap();
-        let signature_counter = env.persist().global_signature_counter().unwrap();
+        let signature_counter = if env.customization().use_signature_counter() {
+            env.persist().global_signature_counter().unwrap()
+        } else {
+            0
+        };
         match make_credential_response.as_ref().unwrap() {
             ResponseData::AuthenticatorMakeCredential(make_credential_response) => {
                 let AuthenticatorMakeCredentialResponse {
@@ -4309,6 +4315,89 @@ mod test {
             assert!(next_counter > last_counter);
             last_counter = next_counter;
         }
+    }
+
+    #[test]
+    fn test_disabled_signature_counter() {
+        let mut env = TestEnv::default();
+        env.customization_mut().set_use_signature_counter(false);
+        let mut ctap_state = CtapState::<TestEnv>::new(&mut env);
+
+        let make_credential_params = create_minimal_make_credential_parameters();
+        let make_response = ctap_state
+            .process_make_credential(&mut env, make_credential_params, DUMMY_CHANNEL)
+            .unwrap();
+        match make_response {
+            ResponseData::AuthenticatorMakeCredential(response) => {
+                assert_eq!(&response.auth_data[33..37], &[0x00, 0x00, 0x00, 0x00]);
+            }
+            _ => panic!("Invalid response type"),
+        }
+
+        for _ in 0..2 {
+            let get_assertion_params = AuthenticatorGetAssertionParameters {
+                rp_id: String::from("example.com"),
+                client_data_hash: vec![0xCD],
+                allow_list: None,
+                extensions: GetAssertionExtensions::default(),
+                options: GetAssertionOptions {
+                    up: false,
+                    uv: false,
+                },
+                pin_uv_auth_param: None,
+                pin_uv_auth_protocol: None,
+            };
+            let get_assertion_response =
+                ctap_state.process_get_assertion(&mut env, get_assertion_params, DUMMY_CHANNEL);
+            check_assertion_response(get_assertion_response, vec![0x1D], 0, None);
+        }
+    }
+
+    #[test]
+    fn test_disabled_signature_counter_ignores_stored_counter() {
+        let mut env = TestEnv::default();
+        env.persist().incr_global_signature_counter(5).unwrap();
+        let stored_counter = env.persist().global_signature_counter().unwrap();
+        assert!(stored_counter > 1);
+
+        env.customization_mut().set_use_signature_counter(false);
+        let mut ctap_state = CtapState::<TestEnv>::new(&mut env);
+
+        let auth_data = ctap_state
+            .generate_auth_data(&mut env, &[0xAA; 32], 0x01)
+            .unwrap();
+        assert_eq!(&auth_data[33..37], &[0x00, 0x00, 0x00, 0x00]);
+
+        let make_credential_params = create_minimal_make_credential_parameters();
+        let make_response = ctap_state
+            .process_make_credential(&mut env, make_credential_params, DUMMY_CHANNEL)
+            .unwrap();
+        match make_response {
+            ResponseData::AuthenticatorMakeCredential(response) => {
+                assert_eq!(&response.auth_data[33..37], &[0x00, 0x00, 0x00, 0x00]);
+            }
+            _ => panic!("Invalid response type"),
+        }
+
+        let get_assertion_params = AuthenticatorGetAssertionParameters {
+            rp_id: String::from("example.com"),
+            client_data_hash: vec![0xCD],
+            allow_list: None,
+            extensions: GetAssertionExtensions::default(),
+            options: GetAssertionOptions {
+                up: false,
+                uv: false,
+            },
+            pin_uv_auth_param: None,
+            pin_uv_auth_protocol: None,
+        };
+        let get_assertion_response =
+            ctap_state.process_get_assertion(&mut env, get_assertion_params, DUMMY_CHANNEL);
+        check_assertion_response(get_assertion_response, vec![0x1D], 0, None);
+        assert_eq!(
+            env.persist().global_signature_counter().unwrap(),
+            stored_counter
+        );
     }
 
     #[test]

@@ -55,6 +55,7 @@ pub struct CredentialSource {
     pub rp_id_hash: [u8; 32],
     pub cred_protect_policy: Option<CredentialProtectionPolicy>,
     pub cred_blob: Option<Vec<u8>>,
+    pub third_party_payment: bool,
 }
 
 /// CBOR map keys for serialized credential IDs.
@@ -63,6 +64,7 @@ enum CredentialSourceField {
     RpIdHash = 1,
     CredProtectPolicy = 2,
     CredBlob = 3,
+    ThirdPartyPayment = 4,
 }
 
 impl From<CredentialSourceField> for cbor::Value {
@@ -139,11 +141,13 @@ impl<T: Helper> KeyStore for T {
     /// stored server-side, this information is already available (unencrypted).
     fn wrap_credential(&mut self, credential: CredentialSource) -> Result<Vec<u8>, Error> {
         let mut payload = Vec::new();
+        let third_party_payment = credential.third_party_payment.then_some(true);
         let cbor = cbor_map_options! {
           CredentialSourceField::PrivateKey => credential.wrapped_private_key,
           CredentialSourceField::RpIdHash => credential.rp_id_hash,
           CredentialSourceField::CredProtectPolicy => credential.cred_protect_policy,
           CredentialSourceField::CredBlob => credential.cred_blob,
+          CredentialSourceField::ThirdPartyPayment => third_party_payment,
         };
         cbor_write(cbor, &mut payload).map_err(|_| Error)?;
         let version = if payload.len() <= MAX_PADDING_LENGTH as usize {
@@ -368,6 +372,7 @@ fn decrypt_cbor_credential_id<E: Env>(
           CredentialSourceField::RpIdHash => rp_id_hash,
           CredentialSourceField::CredProtectPolicy => cred_protect_policy,
           CredentialSourceField::CredBlob => cred_blob,
+          CredentialSourceField::ThirdPartyPayment => third_party_payment,
       } = extract_map(cbor_credential_source)?;
     }
     Ok(match (wrapped_private_key, rp_id_hash) {
@@ -381,11 +386,16 @@ fn decrypt_cbor_credential_id<E: Env>(
                 .transpose()
                 .map_err(|_| Error)?;
             let cred_blob = cred_blob.map(extract_byte_string).transpose()?;
+            let third_party_payment = third_party_payment
+                .map(extract_bool)
+                .transpose()?
+                .unwrap_or(false);
             Some(CredentialSource {
                 wrapped_private_key,
                 rp_id_hash: rp_id_hash.try_into().unwrap(),
                 cred_protect_policy,
                 cred_blob,
+                third_party_payment,
             })
         }
         _ => None,
@@ -396,6 +406,10 @@ fn extract_byte_string(cbor_value: cbor::Value) -> Result<Vec<u8>, Error> {
     cbor_value.extract_byte_string().ok_or(Error)
 }
 
+fn extract_bool(cbor_value: cbor::Value) -> Result<bool, Error> {
+    cbor_value.extract_bool().ok_or(Error)
+}
+
 fn extract_map(cbor_value: cbor::Value) -> Result<Vec<(cbor::Value, cbor::Value)>, Error> {
     cbor_value.extract_map().ok_or(Error)
 }
@@ -403,6 +417,7 @@ fn extract_map(cbor_value: cbor::Value) -> Result<Vec<(cbor::Value, cbor::Value)
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::api::customization::Customization;
     use crate::api::private_key::PrivateKey;
     use crate::ctap::data_formats::SignatureAlgorithm;
     use crate::env::test::TestEnv;
@@ -419,6 +434,7 @@ mod test {
             rp_id_hash: [0x55; 32],
             cred_protect_policy: Some(CredentialProtectionPolicy::UserVerificationOptional),
             cred_blob: Some(vec![0xAA; 32]),
+            third_party_payment: false,
         }
     }
 
@@ -620,6 +636,7 @@ mod test {
             rp_id_hash: [0x55; 32],
             cred_protect_policy,
             cred_blob,
+            third_party_payment: false,
         }
     }
 
@@ -813,5 +830,22 @@ mod test {
         bad_pad[AES_BLOCK_SIZE - 2] = 0x01;
         bad_pad[AES_BLOCK_SIZE - 1] = 0x02;
         assert_eq!(remove_padding_v2(&bad_pad), Err(Error));
+    }
+
+    #[test]
+    fn test_wrap_unwrap_credential_third_party_payment() {
+        let mut env = TestEnv::default();
+        let mut credential_source = generate_credential_source(&mut env, SignatureAlgorithm::Es256);
+        credential_source.cred_blob = Some(vec![0xAA; env.customization().max_cred_blob_length()]);
+        credential_source.third_party_payment = true;
+        let credential_id = env
+            .key_store()
+            .wrap_credential(credential_source.clone())
+            .unwrap();
+        let unwrapped = env
+            .key_store()
+            .unwrap_credential(&credential_id, &[0x55; 32])
+            .unwrap();
+        assert_eq!(unwrapped, Some(credential_source));
     }
 }

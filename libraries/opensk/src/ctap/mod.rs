@@ -355,6 +355,7 @@ fn to_public_source(
         user_icon: None,
         cred_blob: credential_source.cred_blob,
         large_blob_key: None,
+        third_party_payment: credential_source.third_party_payment,
     }
 }
 
@@ -1129,6 +1130,7 @@ impl<E: Env> CtapState<E> {
                     .map(|s| truncate_to_char_boundary(&s, 64).to_string()),
                 cred_blob,
                 large_blob_key: large_blob_key.clone(),
+                third_party_payment: extensions.third_party_payment,
             };
             credential_store::store_credential(env, credential_source)?;
             random_id
@@ -1138,6 +1140,7 @@ impl<E: Env> CtapState<E> {
                 rp_id_hash,
                 cred_protect_policy,
                 cred_blob,
+                third_party_payment: extensions.third_party_payment,
             };
             env.key_store()
                 .wrap_credential(credential_source)
@@ -1258,7 +1261,10 @@ impl<E: Env> CtapState<E> {
 
         let private_key = PrivateKey::from_cbor(credential.wrapped_private_key)?;
         // Process extensions.
-        if extensions.hmac_secret.is_some() || extensions.cred_blob {
+        if extensions.hmac_secret.is_some()
+            || extensions.cred_blob
+            || extensions.third_party_payment
+        {
             let encrypted_output = if let Some(hmac_secret_input) = extensions.hmac_secret {
                 let cred_random = self.generate_cred_random(env, &private_key, has_uv)?;
                 Some(
@@ -1274,9 +1280,15 @@ impl<E: Env> CtapState<E> {
             } else {
                 None
             };
+            let third_party_payment_output = if extensions.third_party_payment {
+                Some(credential.third_party_payment)
+            } else {
+                None
+            };
             let extensions_output = cbor_map_options! {
                 "credBlob" => cred_blob,
                 "hmac-secret" => encrypted_output,
+                "thirdPartyPayment" => third_party_payment_output,
             };
             cbor_write(extensions_output, &mut auth_data)?;
         }
@@ -1424,7 +1436,10 @@ impl<E: Env> CtapState<E> {
         if options.up {
             flags |= UP_FLAG;
         }
-        if extensions.hmac_secret.is_some() || extensions.cred_blob {
+        if extensions.hmac_secret.is_some()
+            || extensions.cred_blob
+            || extensions.third_party_payment
+        {
             flags |= ED_FLAG;
         }
 
@@ -1564,6 +1579,7 @@ impl<E: Env> CtapState<E> {
                     String::from("minPinLength"),
                     String::from("credBlob"),
                     String::from("largeBlobKey"),
+                    String::from("thirdPartyPayment"),
                 ]),
                 aaguid: env.persist().aaguid()?,
                 options: Some(options),
@@ -1685,6 +1701,7 @@ mod test {
     use crate::api::key_store::{
         CBOR_CREDENTIAL_ID_SIZE, CBOR_CREDENTIAL_ID_V2_VERSION, CBOR_CREDENTIAL_ID_VERSION,
     };
+    use crate::api::private_key::PrivateKey;
     use crate::ctap::command::AuthenticatorLargeBlobsParameters;
     use crate::env::EcdhSk;
     use crate::env::test::TestEnv;
@@ -1771,6 +1788,7 @@ mod test {
                     String::from("minPinLength"),
                     String::from("credBlob"),
                     String::from("largeBlobKey"),
+                    String::from("thirdPartyPayment"),
                 ],
             0x03 => &aaguid[..],
             0x04 => cbor_map_options! {
@@ -2344,6 +2362,7 @@ mod test {
             user_icon: None,
             cred_blob: None,
             large_blob_key: None,
+            third_party_payment: false,
         };
         assert!(credential_store::store_credential(&mut env, excluded_credential_source).is_ok());
 
@@ -3441,6 +3460,7 @@ mod test {
             user_icon: None,
             cred_blob: None,
             large_blob_key: None,
+            third_party_payment: false,
         };
         credential_store::store_credential(&mut env, excluded_credential_source).unwrap();
 
@@ -3662,6 +3682,7 @@ mod test {
             user_icon: None,
             cred_blob: None,
             large_blob_key: None,
+            third_party_payment: false,
         };
         assert!(credential_store::store_credential(&mut env, credential).is_ok());
 
@@ -3714,6 +3735,7 @@ mod test {
             user_icon: None,
             cred_blob: None,
             large_blob_key: None,
+            third_party_payment: false,
         };
         assert!(credential_store::store_credential(&mut env, credential).is_ok());
 
@@ -3831,6 +3853,7 @@ mod test {
             user_icon: None,
             cred_blob: Some(vec![0xCB]),
             large_blob_key: None,
+            third_party_payment: false,
         };
         assert!(credential_store::store_credential(&mut env, credential).is_ok());
 
@@ -3931,6 +3954,258 @@ mod test {
     }
 
     #[test]
+    fn test_process_get_assertion_with_third_party_payment() {
+        let mut env = TestEnv::default();
+        let private_key = PrivateKey::new_ecdsa(&mut env).unwrap();
+        let wrapped_private_key = private_key.to_cbor();
+        let credential_id = env.rng().gen_uniform_u8x32().to_vec();
+        let mut ctap_state = CtapState::<TestEnv>::new(&mut env);
+
+        let credential = PublicKeyCredentialSource {
+            key_type: PublicKeyCredentialType::PublicKey,
+            credential_id,
+            wrapped_private_key,
+            rp_id: String::from("example.com"),
+            user_handle: vec![0x1D],
+            user_display_name: None,
+            cred_protect_policy: None,
+            creation_order: 0,
+            user_name: None,
+            user_icon: None,
+            cred_blob: None,
+            large_blob_key: None,
+            third_party_payment: true,
+        };
+        assert!(credential_store::store_credential(&mut env, credential).is_ok());
+
+        let extensions = GetAssertionExtensions {
+            third_party_payment: true,
+            ..Default::default()
+        };
+        let get_assertion_params = AuthenticatorGetAssertionParameters {
+            rp_id: String::from("example.com"),
+            client_data_hash: vec![0xCD],
+            allow_list: None,
+            extensions,
+            options: GetAssertionOptions {
+                up: false,
+                uv: false,
+            },
+            pin_uv_auth_param: None,
+            pin_uv_auth_protocol: None,
+        };
+        let get_assertion_response =
+            ctap_state.process_get_assertion(&mut env, get_assertion_params, DUMMY_CHANNEL);
+        let signature_counter = env.persist().global_signature_counter().unwrap();
+        let expected_extension_cbor = [
+            0xA1, 0x71, 0x74, 0x68, 0x69, 0x72, 0x64, 0x50, 0x61, 0x72, 0x74, 0x79, 0x50, 0x61,
+            0x79, 0x6D, 0x65, 0x6E, 0x74, 0xF5,
+        ];
+        check_assertion_response_with_extension(
+            get_assertion_response,
+            Some(vec![0x1D]),
+            signature_counter,
+            None,
+            &expected_extension_cbor,
+        );
+
+        let get_assertion_params = AuthenticatorGetAssertionParameters {
+            rp_id: String::from("example.com"),
+            client_data_hash: vec![0xCD],
+            allow_list: None,
+            extensions: GetAssertionExtensions::default(),
+            options: GetAssertionOptions {
+                up: false,
+                uv: false,
+            },
+            pin_uv_auth_param: None,
+            pin_uv_auth_protocol: None,
+        };
+        let get_assertion_response =
+            ctap_state.process_get_assertion(&mut env, get_assertion_params, DUMMY_CHANNEL);
+        let signature_counter = env.persist().global_signature_counter().unwrap();
+        check_assertion_response(get_assertion_response, vec![0x1D], signature_counter, None);
+    }
+
+    #[test]
+    fn test_non_resident_process_get_assertion_with_third_party_payment() {
+        let mut env = TestEnv::default();
+        let mut ctap_state = CtapState::new(&mut env);
+
+        let extensions = MakeCredentialExtensions {
+            third_party_payment: true,
+            ..Default::default()
+        };
+        let mut make_credential_params = create_minimal_make_credential_parameters();
+        make_credential_params.extensions = extensions;
+        make_credential_params.options.rk = false;
+        let make_credential_response =
+            ctap_state.process_make_credential(&mut env, make_credential_params, DUMMY_CHANNEL);
+        check_make_response(
+            &mut env,
+            &make_credential_response,
+            0x41,
+            CBOR_CREDENTIAL_ID_SIZE as u8,
+            &[],
+        );
+
+        let credential_id = parse_credential_id_from_non_resident_make_credential_response(
+            &mut env,
+            make_credential_response.unwrap(),
+        );
+        let cred_desc = PublicKeyCredentialDescriptor {
+            key_type: PublicKeyCredentialType::PublicKey,
+            key_id: credential_id,
+            transports: None,
+        };
+        let extensions = GetAssertionExtensions {
+            third_party_payment: true,
+            ..Default::default()
+        };
+        let get_assertion_params = AuthenticatorGetAssertionParameters {
+            rp_id: String::from("example.com"),
+            client_data_hash: vec![0xCD],
+            allow_list: Some(vec![cred_desc]),
+            extensions,
+            options: GetAssertionOptions {
+                up: false,
+                uv: false,
+            },
+            pin_uv_auth_param: None,
+            pin_uv_auth_protocol: None,
+        };
+        let get_assertion_response =
+            ctap_state.process_get_assertion(&mut env, get_assertion_params, DUMMY_CHANNEL);
+        let signature_counter = env.persist().global_signature_counter().unwrap();
+        let expected_extension_cbor = [
+            0xA1, 0x71, 0x74, 0x68, 0x69, 0x72, 0x64, 0x50, 0x61, 0x72, 0x74, 0x79, 0x50, 0x61,
+            0x79, 0x6D, 0x65, 0x6E, 0x74, 0xF5,
+        ];
+        check_assertion_response_with_extension(
+            get_assertion_response,
+            None,
+            signature_counter,
+            None,
+            &expected_extension_cbor,
+        );
+    }
+
+    #[test]
+    fn test_process_get_assertion_with_third_party_payment_false() {
+        let mut env = TestEnv::default();
+        let private_key = PrivateKey::new_ecdsa(&mut env).unwrap();
+        let credential_id = env.rng().gen_uniform_u8x32().to_vec();
+        let mut ctap_state = CtapState::<TestEnv>::new(&mut env);
+
+        let credential = PublicKeyCredentialSource {
+            key_type: PublicKeyCredentialType::PublicKey,
+            credential_id: credential_id.clone(),
+            wrapped_private_key: private_key.to_cbor(),
+            rp_id: String::from("example.com"),
+            user_handle: vec![0x1D],
+            user_display_name: None,
+            cred_protect_policy: None,
+            creation_order: 0,
+            user_name: None,
+            user_icon: None,
+            cred_blob: None,
+            large_blob_key: None,
+            third_party_payment: false,
+        };
+        credential_store::store_credential(&mut env, credential).unwrap();
+
+        let get_assertion_params = AuthenticatorGetAssertionParameters {
+            rp_id: String::from("example.com"),
+            client_data_hash: vec![0xCD],
+            allow_list: Some(vec![PublicKeyCredentialDescriptor {
+                key_type: PublicKeyCredentialType::PublicKey,
+                key_id: credential_id,
+                transports: None,
+            }]),
+            extensions: GetAssertionExtensions {
+                third_party_payment: true,
+                ..Default::default()
+            },
+            options: GetAssertionOptions {
+                up: false,
+                uv: false,
+            },
+            pin_uv_auth_param: None,
+            pin_uv_auth_protocol: None,
+        };
+        let get_assertion_response =
+            ctap_state.process_get_assertion(&mut env, get_assertion_params, DUMMY_CHANNEL);
+        let signature_counter = env.persist().global_signature_counter().unwrap();
+        let expected_extension_cbor = [
+            0xA1, 0x71, 0x74, 0x68, 0x69, 0x72, 0x64, 0x50, 0x61, 0x72, 0x74, 0x79, 0x50, 0x61,
+            0x79, 0x6D, 0x65, 0x6E, 0x74, 0xF4,
+        ];
+        check_assertion_response_with_extension(
+            get_assertion_response,
+            Some(vec![0x1D]),
+            signature_counter,
+            None,
+            &expected_extension_cbor,
+        );
+    }
+
+    #[test]
+    fn test_process_get_assertion_with_third_party_payment_legacy_credential() {
+        let mut env = TestEnv::default();
+        let private_key = PrivateKey::new_ecdsa(&mut env).unwrap();
+        let credential_id = env.rng().gen_uniform_u8x32().to_vec();
+        let mut ctap_state = CtapState::<TestEnv>::new(&mut env);
+
+        let legacy_cbor_map = cbor_map! {
+            0 => credential_id.clone(),
+            2 => "example.com".to_string(),
+            3 => vec![0x1E],
+            7 => 1u64,
+            12 => private_key.to_cbor(),
+        };
+        let mut legacy_bytes = Vec::new();
+        cbor_write(legacy_cbor_map, &mut legacy_bytes).unwrap();
+        let free_key = env.persist().free_credential_key().unwrap();
+        env.persist()
+            .write_credential_bytes(free_key, &legacy_bytes)
+            .unwrap();
+
+        let get_assertion_params = AuthenticatorGetAssertionParameters {
+            rp_id: String::from("example.com"),
+            client_data_hash: vec![0xCD],
+            allow_list: Some(vec![PublicKeyCredentialDescriptor {
+                key_type: PublicKeyCredentialType::PublicKey,
+                key_id: credential_id,
+                transports: None,
+            }]),
+            extensions: GetAssertionExtensions {
+                third_party_payment: true,
+                ..Default::default()
+            },
+            options: GetAssertionOptions {
+                up: false,
+                uv: false,
+            },
+            pin_uv_auth_param: None,
+            pin_uv_auth_protocol: None,
+        };
+        let get_assertion_response =
+            ctap_state.process_get_assertion(&mut env, get_assertion_params, DUMMY_CHANNEL);
+        let signature_counter = env.persist().global_signature_counter().unwrap();
+        let expected_extension_cbor = [
+            0xA1, 0x71, 0x74, 0x68, 0x69, 0x72, 0x64, 0x50, 0x61, 0x72, 0x74, 0x79, 0x50, 0x61,
+            0x79, 0x6D, 0x65, 0x6E, 0x74, 0xF4,
+        ];
+        check_assertion_response_with_extension(
+            get_assertion_response,
+            Some(vec![0x1E]),
+            signature_counter,
+            None,
+            &expected_extension_cbor,
+        );
+    }
+
+    #[test]
     fn test_process_get_assertion_with_large_blob_key() {
         let mut env = TestEnv::default();
         let private_key = PrivateKey::new_ecdsa(&mut env).unwrap();
@@ -3951,6 +4226,7 @@ mod test {
             user_icon: None,
             cred_blob: None,
             large_blob_key: Some(vec![0x1C; 32]),
+            third_party_payment: false,
         };
         assert!(credential_store::store_credential(&mut env, credential).is_ok());
 
@@ -4240,6 +4516,7 @@ mod test {
             user_icon: None,
             cred_blob: None,
             large_blob_key: None,
+            third_party_payment: false,
         };
         assert!(credential_store::store_credential(&mut env, credential_source).is_ok());
         assert!(credential_store::count_credentials(&mut env).unwrap() > 0);
@@ -4518,6 +4795,7 @@ mod test {
             user_icon: Some("icon".to_string()),
             cred_blob: None,
             large_blob_key: None,
+            third_party_payment: false,
         };
 
         let mut ctap_state = CtapState::<TestEnv>::new(&mut env);

@@ -83,6 +83,8 @@ fn enumerate_credentials_response<E: Env>(
         user_icon,
         cred_blob: _,
         large_blob_key,
+        third_party_payment,
+        ..
     } = credential;
     let user = PublicKeyCredentialUserEntity {
         user_id: user_handle,
@@ -107,6 +109,7 @@ fn enumerate_credentials_response<E: Env>(
         total_credentials,
         cred_protect,
         large_blob_key,
+        third_party_payment: Some(third_party_payment),
         ..Default::default()
     })
 }
@@ -406,6 +409,7 @@ mod test {
             user_icon: Some("icon".to_string()),
             cred_blob: None,
             large_blob_key: None,
+            third_party_payment: false,
         }
     }
 
@@ -1273,5 +1277,75 @@ mod test {
             let response = ctap_state.process_command(&mut env, &command, DUMMY_CHANNEL);
             assert_eq!(response, vec![expected_status as u8]);
         }
+    }
+
+    #[test]
+    fn test_process_enumerate_credentials_third_party_payment() {
+        let mut env = TestEnv::default();
+        let key_agreement_key = EcdhSk::<TestEnv>::random(env.rng());
+        let pin_uv_auth_token = [0x55; 32];
+        let client_pin = ClientPin::<TestEnv>::new_test(
+            &mut env,
+            key_agreement_key,
+            pin_uv_auth_token,
+            PinUvAuthProtocol::V1,
+        );
+        let mut credential_false = create_credential_source(&mut env);
+        credential_false.user_handle = vec![0x01];
+        credential_false.third_party_payment = false;
+        let mut credential_true = create_credential_source(&mut env);
+        credential_true.user_handle = vec![0x02];
+        credential_true.third_party_payment = true;
+
+        let mut ctap_state = CtapState::new(&mut env);
+        ctap_state.client_pin = client_pin;
+        credential_store::store_credential(&mut env, credential_false).unwrap();
+        credential_store::store_credential(&mut env, credential_true).unwrap();
+        env.persist().set_pin(&[0u8; 16], 4).unwrap();
+
+        let sub_command_params = cbor_map! {
+            0x01 => Sha::<TestEnv>::digest(b"example.com").to_vec(),
+        };
+        let mut msg = vec![CredentialManagementSubCommand::EnumerateCredentialsBegin as u8];
+        super::super::cbor_write(sub_command_params.clone(), &mut msg).unwrap();
+        let pin_uv_auth_param =
+            authenticate_pin_uv_auth_token(&pin_uv_auth_token, &msg, PinUvAuthProtocol::V1);
+
+        let begin_resp = process_credential_management(
+            &mut env,
+            &mut ctap_state.stateful_command_permission,
+            &mut ctap_state.client_pin,
+            AuthenticatorCredentialManagementParameters {
+                sub_command: CredentialManagementSubCommand::EnumerateCredentialsBegin,
+                sub_command_params: Some(sub_command_params),
+                pin_uv_auth_protocol: Some(PinUvAuthProtocol::V1),
+                pin_uv_auth_param: Some(pin_uv_auth_param),
+            },
+            DUMMY_CHANNEL,
+        )
+        .unwrap();
+        let next_resp = process_credential_management(
+            &mut env,
+            &mut ctap_state.stateful_command_permission,
+            &mut ctap_state.client_pin,
+            AuthenticatorCredentialManagementParameters {
+                sub_command: CredentialManagementSubCommand::EnumerateCredentialsGetNextCredential,
+                sub_command_params: None,
+                pin_uv_auth_protocol: None,
+                pin_uv_auth_param: None,
+            },
+            DUMMY_CHANNEL,
+        )
+        .unwrap();
+
+        let mut tpp_values: Vec<Option<bool>> = [begin_resp, next_resp]
+            .into_iter()
+            .map(|resp| match resp {
+                ResponseData::AuthenticatorCredentialManagement(Some(r)) => r.third_party_payment,
+                _ => panic!("Invalid response type"),
+            })
+            .collect();
+        tpp_values.sort();
+        assert_eq!(tpp_values, vec![Some(false), Some(true)]);
     }
 }

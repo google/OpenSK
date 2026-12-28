@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::data_formats::{
-    AuthenticatorTransport, CoseKey, CredentialProtectionPolicy, PackedAttestationStatement,
+    AttestationStatement, AuthenticatorTransport, CoseKey, CredentialProtectionPolicy,
     PublicKeyCredentialDescriptor, PublicKeyCredentialParameter, PublicKeyCredentialRpEntity,
     PublicKeyCredentialUserEntity,
 };
@@ -68,9 +68,8 @@ impl From<ResponseData> for Option<cbor::Value> {
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct AuthenticatorMakeCredentialResponse {
-    pub fmt: String,
     pub auth_data: Vec<u8>,
-    pub att_stmt: PackedAttestationStatement,
+    pub att_stmt: AttestationStatement,
     pub ep_att: Option<bool>,
     pub large_blob_key: Option<Vec<u8>>,
 }
@@ -78,7 +77,6 @@ pub struct AuthenticatorMakeCredentialResponse {
 impl From<AuthenticatorMakeCredentialResponse> for cbor::Value {
     fn from(make_credential_response: AuthenticatorMakeCredentialResponse) -> Self {
         let AuthenticatorMakeCredentialResponse {
-            fmt,
             auth_data,
             att_stmt,
             ep_att,
@@ -86,7 +84,7 @@ impl From<AuthenticatorMakeCredentialResponse> for cbor::Value {
         } = make_credential_response;
 
         cbor_map_options! {
-            0x01 => fmt,
+            0x01 => att_stmt.fmt(),
             0x02 => auth_data,
             0x03 => att_stmt,
             0x04 => ep_att,
@@ -151,6 +149,7 @@ pub struct AuthenticatorGetInfoResponse {
     pub certifications: Option<Vec<(String, i64)>>,
     pub remaining_discoverable_credentials: Option<u64>,
     // - 0x15: vendorPrototypeConfigCommands missing as we don't support it.
+    pub attestation_formats: Option<Vec<String>>,
     pub uv_count_since_last_pin_entry: Option<u64>,
 }
 
@@ -177,6 +176,7 @@ impl From<AuthenticatorGetInfoResponse> for cbor::Value {
             uv_modality,
             certifications,
             remaining_discoverable_credentials,
+            attestation_formats,
             uv_count_since_last_pin_entry,
         } = get_info_response;
 
@@ -217,6 +217,7 @@ impl From<AuthenticatorGetInfoResponse> for cbor::Value {
             0x12 => uv_modality,
             0x13 => certifications_cbor,
             0x14 => remaining_discoverable_credentials,
+            0x16 => attestation_formats.map(|vec| cbor_array_vec!(vec)),
             0x17 => uv_count_since_last_pin_entry,
         }
     }
@@ -376,9 +377,8 @@ mod test {
         };
 
         let make_credential_response = AuthenticatorMakeCredentialResponse {
-            fmt: "packed".to_string(),
             auth_data: vec![0xAD],
-            att_stmt,
+            att_stmt: AttestationStatement::Packed(att_stmt),
             ep_att: Some(true),
             large_blob_key: Some(vec![0x1B]),
         };
@@ -389,6 +389,25 @@ mod test {
             0x02 => vec![0xAD],
             0x03 => cbor_packed_attestation_statement,
             0x04 => true,
+            0x05 => vec![0x1B],
+        };
+        assert_eq!(response_cbor, Some(expected_cbor));
+    }
+
+    #[test]
+    fn test_make_credential_none_into_cbor() {
+        let make_credential_response = AuthenticatorMakeCredentialResponse {
+            auth_data: vec![0xAD],
+            att_stmt: AttestationStatement::None,
+            ep_att: None,
+            large_blob_key: Some(vec![0x1B]),
+        };
+        let response_cbor: Option<cbor::Value> =
+            ResponseData::AuthenticatorMakeCredential(make_credential_response).into();
+        let expected_cbor = cbor_map_options! {
+            0x01 => "none",
+            0x02 => vec![0xAD],
+            0x03 => cbor_map! {},
             0x05 => vec![0x1B],
         };
         assert_eq!(response_cbor, Some(expected_cbor));
@@ -461,6 +480,7 @@ mod test {
             uv_modality: None,
             certifications: None,
             remaining_discoverable_credentials: None,
+            attestation_formats: None,
             uv_count_since_last_pin_entry: None,
         };
         let response_cbor: Option<cbor::Value> =
@@ -496,6 +516,7 @@ mod test {
             uv_modality: Some(1),
             certifications: Some(vec![(String::from("example-cert"), 1)]),
             remaining_discoverable_credentials: Some(150),
+            attestation_formats: Some(vec!["packed".to_string()]),
             uv_count_since_last_pin_entry: Some(3),
         };
         let response_cbor: Option<cbor::Value> =
@@ -521,6 +542,7 @@ mod test {
             0x12 => 1,
             0x13 => cbor_map! {"example-cert" => 1},
             0x14 => 150,
+            0x16 => cbor_array!["packed"],
             0x17 => 3,
         };
         assert_eq!(response_cbor, Some(expected_cbor));

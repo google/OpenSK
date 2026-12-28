@@ -43,7 +43,7 @@ const MAX_USER_HANDLE_LENGTH: usize = 64;
 
 // CTAP specification (version 20190130) section 6.1
 #[derive(Debug, PartialEq, Eq)]
-#[allow(clippy::enum_variant_names)]
+#[allow(clippy::enum_variant_names, clippy::large_enum_variant)]
 pub enum Command {
     AuthenticatorMakeCredential(AuthenticatorMakeCredentialParameters),
     AuthenticatorGetAssertion(AuthenticatorGetAssertionParameters),
@@ -170,6 +170,7 @@ pub struct AuthenticatorMakeCredentialParameters {
     pub pin_uv_auth_param: Option<Vec<u8>>,
     pub pin_uv_auth_protocol: Option<PinUvAuthProtocol>,
     pub enterprise_attestation: Option<u64>,
+    pub attestation_formats_preference: Option<Vec<String>>,
 }
 
 impl TryFrom<cbor::Value> for AuthenticatorMakeCredentialParameters {
@@ -188,6 +189,7 @@ impl TryFrom<cbor::Value> for AuthenticatorMakeCredentialParameters {
                 0x08 => pin_uv_auth_param,
                 0x09 => pin_uv_auth_protocol,
                 0x0A => enterprise_attestation,
+                0x0B => attestation_formats_preference,
             } = extract_map(cbor_value)?;
         }
 
@@ -242,6 +244,14 @@ impl TryFrom<cbor::Value> for AuthenticatorMakeCredentialParameters {
             .transpose()?;
         // We don't convert into EnterpriseAttestationMode to maintain the correct order of errors.
         let enterprise_attestation = enterprise_attestation.map(extract_unsigned).transpose()?;
+        let attestation_formats_preference = attestation_formats_preference
+            .map(|entry| {
+                extract_array(entry)?
+                    .into_iter()
+                    .map(extract_text_string)
+                    .collect::<CtapResult<Vec<String>>>()
+            })
+            .transpose()?;
 
         Ok(AuthenticatorMakeCredentialParameters {
             client_data_hash,
@@ -254,6 +264,7 @@ impl TryFrom<cbor::Value> for AuthenticatorMakeCredentialParameters {
             pin_uv_auth_param,
             pin_uv_auth_protocol,
             enterprise_attestation,
+            attestation_formats_preference,
         })
     }
 }
@@ -677,6 +688,7 @@ mod test {
             0x08 => vec![0x12, 0x34],
             0x09 => 1,
             0x0A => 2,
+            0x0B => cbor_array!["none", "packed"],
         };
         let returned_make_credential_parameters =
             AuthenticatorMakeCredentialParameters::try_from(cbor_value).unwrap();
@@ -711,6 +723,7 @@ mod test {
             pin_uv_auth_param: Some(vec![0x12, 0x34]),
             pin_uv_auth_protocol: Some(PinUvAuthProtocol::V1),
             enterprise_attestation: Some(2),
+            attestation_formats_preference: Some(vec!["none".to_string(), "packed".to_string()]),
         };
 
         assert_eq!(

@@ -509,6 +509,31 @@ impl TryFrom<cbor::Value> for GetAssertionOptions {
     }
 }
 
+// https://www.w3.org/TR/webauthn-3/#sctn-defined-attestation-formats
+#[derive(Debug, PartialEq, Eq)]
+pub enum AttestationStatement {
+    None,
+    Packed(PackedAttestationStatement),
+}
+
+impl AttestationStatement {
+    pub fn fmt(&self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Packed(_) => "packed",
+        }
+    }
+}
+
+impl From<AttestationStatement> for cbor::Value {
+    fn from(att_stmt: AttestationStatement) -> Self {
+        match att_stmt {
+            AttestationStatement::None => cbor_map_options! {},
+            AttestationStatement::Packed(stmt) => stmt.into(),
+        }
+    }
+}
+
 // https://www.w3.org/TR/webauthn/#packed-attestation
 #[derive(Debug, PartialEq, Eq)]
 pub struct PackedAttestationStatement {

@@ -140,10 +140,31 @@ pub enum PinPermission {
     MakeCredential = 0x01,
     GetAssertion = 0x02,
     CredentialManagement = 0x04,
-    #[cfg(feature = "fingerprint")]
     BioEnrollment = 0x08,
     LargeBlobWrite = 0x10,
     AuthenticatorConfiguration = 0x20,
+}
+
+fn check_token_permissions(permissions: u8, permissions_rp_id: &Option<String>) -> CtapResult<()> {
+    if permissions == 0 {
+        return Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER);
+    }
+    // TODO implement perCredMgmtRO
+    #[cfg(not(feature = "fingerprint"))]
+    if permissions & (PinPermission::BioEnrollment as u8) != 0 {
+        return Err(Ctap2StatusCode::CTAP2_ERR_UNAUTHORIZED_PERMISSION);
+    }
+    #[cfg(not(feature = "config_command"))]
+    if permissions & (PinPermission::AuthenticatorConfiguration as u8) != 0 {
+        return Err(Ctap2StatusCode::CTAP2_ERR_UNAUTHORIZED_PERMISSION);
+    }
+    // This check is not mentioned protocol steps, but mentioned in a side note.
+    // Unsure if this is intended by the specification, so I'll keep it strict for now.
+    let mc_gw_permission = PinPermission::MakeCredential as u8 | PinPermission::GetAssertion as u8;
+    if permissions & mc_gw_permission != 0 && permissions_rp_id.is_none() {
+        return Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER);
+    }
+    Ok(())
 }
 
 pub struct ClientPin<E: Env> {
@@ -335,6 +356,60 @@ impl<E: Env> ClientPin<E> {
         Ok(())
     }
 
+    fn verify_pin_for_token(
+        &mut self,
+        env: &mut E,
+        pin_uv_auth_protocol: PinUvAuthProtocol,
+        key_agreement: CoseKey,
+        pin_hash_enc: Vec<u8>,
+        force_pin_change_error: Ctap2StatusCode,
+    ) -> CtapResult<SharedSecret<E>> {
+        if pin_retries(env)? == 0 {
+            return Err(Ctap2StatusCode::CTAP2_ERR_PIN_BLOCKED);
+        }
+        let shared_secret = self.get_shared_secret(pin_uv_auth_protocol, key_agreement)?;
+        self.verify_pin_hash_enc(env, pin_uv_auth_protocol, &shared_secret, pin_hash_enc)?;
+        if env.persist().has_force_pin_change()? {
+            return Err(force_pin_change_error);
+        }
+        Ok(shared_secret)
+    }
+
+    fn issue_ephemeral_token(
+        &mut self,
+        env: &mut E,
+        pin_uv_auth_protocol: PinUvAuthProtocol,
+        shared_secret: &SharedSecret<E>,
+        built_in_uv: bool,
+        permissions: Option<(u8, Option<String>)>,
+    ) -> CtapResult<AuthenticatorClientPinResponse> {
+        self.pin_protocol_v1.reset_pin_uv_auth_token(env);
+        self.pin_protocol_v2.reset_pin_uv_auth_token(env);
+        self.pin_uv_auth_token_state
+            .begin_using_pin_uv_auth_token(env, built_in_uv);
+        match permissions {
+            Some((permissions, permissions_rp_id)) => {
+                self.pin_uv_auth_token_state.set_permissions(permissions);
+                self.pin_uv_auth_token_state
+                    .set_permissions_rp_id(permissions_rp_id);
+            }
+            None => self.pin_uv_auth_token_state.set_default_permissions(),
+        }
+        let pin_uv_auth_token = shared_secret.encrypt(
+            env,
+            self.get_pin_protocol(pin_uv_auth_protocol)
+                .get_pin_uv_auth_token(),
+        )?;
+
+        Ok(AuthenticatorClientPinResponse {
+            key_agreement: None,
+            pin_uv_auth_token: Some(pin_uv_auth_token),
+            retries: None,
+            power_cycle_state: None,
+            uv_retries: None,
+        })
+    }
+
     fn process_get_pin_token(
         &mut self,
         env: &mut E,
@@ -354,33 +429,14 @@ impl<E: Env> ClientPin<E> {
             return Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER);
         }
 
-        if pin_retries(env)? == 0 {
-            return Err(Ctap2StatusCode::CTAP2_ERR_PIN_BLOCKED);
-        }
-        let shared_secret = self.get_shared_secret(pin_uv_auth_protocol, key_agreement)?;
-        self.verify_pin_hash_enc(env, pin_uv_auth_protocol, &shared_secret, pin_hash_enc)?;
-        if env.persist().has_force_pin_change()? {
-            return Err(Ctap2StatusCode::CTAP2_ERR_PIN_INVALID);
-        }
-
-        self.pin_protocol_v1.reset_pin_uv_auth_token(env);
-        self.pin_protocol_v2.reset_pin_uv_auth_token(env);
-        self.pin_uv_auth_token_state
-            .begin_using_pin_uv_auth_token(env, false);
-        self.pin_uv_auth_token_state.set_default_permissions();
-        let pin_uv_auth_token = shared_secret.encrypt(
+        let shared_secret = self.verify_pin_for_token(
             env,
-            self.get_pin_protocol(pin_uv_auth_protocol)
-                .get_pin_uv_auth_token(),
+            pin_uv_auth_protocol,
+            key_agreement,
+            pin_hash_enc,
+            Ctap2StatusCode::CTAP2_ERR_PIN_INVALID,
         )?;
-
-        Ok(AuthenticatorClientPinResponse {
-            key_agreement: None,
-            pin_uv_auth_token: Some(pin_uv_auth_token),
-            retries: None,
-            power_cycle_state: None,
-            uv_retries: None,
-        })
+        self.issue_ephemeral_token(env, pin_uv_auth_protocol, &shared_secret, false, None)
     }
 
     #[cfg(feature = "fingerprint")]
@@ -398,55 +454,20 @@ impl<E: Env> ClientPin<E> {
             ..
         } = client_pin_params;
         let key_agreement = ok_or_missing(key_agreement)?;
-        let permissions = permissions.ok_or(Ctap2StatusCode::CTAP2_ERR_MISSING_PARAMETER)?;
-
-        if permissions == 0 {
-            return Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER);
-        }
-        // Since credMgmt, uvBioEnroll and largeBlobs are always true in the options,
-        // we only have to check uvAcfg for step 3.4 in CTAP 2.2.
-        // TODO implement perCredMgmtRO
-        #[cfg(not(feature = "config_command"))]
-        if permissions & PinPermission::AuthenticatorConfiguration as u8 > 0 {
-            return Err(Ctap2StatusCode::CTAP2_ERR_UNAUTHORIZED_PERMISSION);
-        }
-        // This check is not mentioned protocol steps, but mentioned in a side note.
-        // Unsure if this is intended by the specification, so I'll keep it strict for now.
-        let mc_gw_permission =
-            PinPermission::MakeCredential as u8 | PinPermission::GetAssertion as u8;
-        if permissions & mc_gw_permission != 0 && permissions_rp_id.is_none() {
-            return Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER);
-        }
+        let permissions = ok_or_missing(permissions)?;
+        check_token_permissions(permissions, &permissions_rp_id)?;
 
         let internal_retry = env.customization().preferred_platform_uv_attempts() == 1;
         perform_built_in_uv(env, channel, internal_retry)?;
-
         let shared_secret = self.get_shared_secret(pin_uv_auth_protocol, key_agreement)?;
-        if env.persist().has_force_pin_change()? {
-            return Err(Ctap2StatusCode::CTAP2_ERR_PIN_INVALID);
-        }
 
-        self.pin_protocol_v1.reset_pin_uv_auth_token(env);
-        self.pin_protocol_v2.reset_pin_uv_auth_token(env);
-        self.pin_uv_auth_token_state
-            .begin_using_pin_uv_auth_token(env, true);
-        let pin_uv_auth_token = shared_secret.encrypt(
+        self.issue_ephemeral_token(
             env,
-            self.get_pin_protocol(pin_uv_auth_protocol)
-                .get_pin_uv_auth_token(),
-        )?;
-
-        self.pin_uv_auth_token_state.set_permissions(permissions);
-        self.pin_uv_auth_token_state
-            .set_permissions_rp_id(permissions_rp_id);
-
-        Ok(AuthenticatorClientPinResponse {
-            key_agreement: None,
-            pin_uv_auth_token: Some(pin_uv_auth_token),
-            retries: None,
-            power_cycle_state: None,
-            uv_retries: None,
-        })
+            pin_uv_auth_protocol,
+            &shared_secret,
+            true,
+            Some((permissions, permissions_rp_id)),
+        )
     }
 
     #[cfg(not(feature = "fingerprint"))]
@@ -478,39 +499,35 @@ impl<E: Env> ClientPin<E> {
     fn process_get_pin_uv_auth_token_using_pin_with_permissions(
         &mut self,
         env: &mut E,
-        mut client_pin_params: AuthenticatorClientPinParameters,
+        client_pin_params: AuthenticatorClientPinParameters,
     ) -> CtapResult<AuthenticatorClientPinResponse> {
-        // Mutating client_pin_params is just an optimization to move it into
-        // process_get_pin_token, without cloning permissions_rp_id here.
-        // getPinToken requires permissions* to be None.
-        let permissions = ok_or_missing(client_pin_params.permissions.take())?;
-        let permissions_rp_id = client_pin_params.permissions_rp_id.take();
+        let AuthenticatorClientPinParameters {
+            pin_uv_auth_protocol,
+            key_agreement,
+            pin_hash_enc,
+            permissions,
+            permissions_rp_id,
+            ..
+        } = client_pin_params;
+        let key_agreement = ok_or_missing(key_agreement)?;
+        let pin_hash_enc = ok_or_missing(pin_hash_enc)?;
+        let permissions = ok_or_missing(permissions)?;
+        check_token_permissions(permissions, &permissions_rp_id)?;
 
-        if permissions == 0 {
-            return Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER);
-        }
-        // Since credMgmt, uvBioEnroll and largeBlobs are always true in the options,
-        // and noMcGaPermissionsWithClientPin and noMcGaPermissionsWithClientPin are both false,
-        // we only have to check authnrCfg for step 3.4 in CTAP 2.2.
-        // TODO implement perCredMgmtRO
-        #[cfg(not(feature = "config_command"))]
-        if permissions & PinPermission::AuthenticatorConfiguration as u8 > 0 {
-            return Err(Ctap2StatusCode::CTAP2_ERR_UNAUTHORIZED_PERMISSION);
-        }
-        // This check is not mentioned protocol steps, but mentioned in a side note.
-        // Unsure if this is intended by the specification, so I'll keep it strict for now.
-        let mc_gw_permission =
-            PinPermission::MakeCredential as u8 | PinPermission::GetAssertion as u8;
-        if permissions & mc_gw_permission != 0 && permissions_rp_id.is_none() {
-            return Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER);
-        }
-
-        let response = self.process_get_pin_token(env, client_pin_params)?;
-        self.pin_uv_auth_token_state.set_permissions(permissions);
-        self.pin_uv_auth_token_state
-            .set_permissions_rp_id(permissions_rp_id);
-
-        Ok(response)
+        let shared_secret = self.verify_pin_for_token(
+            env,
+            pin_uv_auth_protocol,
+            key_agreement,
+            pin_hash_enc,
+            Ctap2StatusCode::CTAP2_ERR_PIN_POLICY_VIOLATION,
+        )?;
+        self.issue_ephemeral_token(
+            env,
+            pin_uv_auth_protocol,
+            &shared_secret,
+            false,
+            Some((permissions, permissions_rp_id)),
+        )
     }
 
     /// Processes the authenticatorClientPin command.
@@ -1623,7 +1640,7 @@ mod test {
         assert_eq!(env.persist().force_pin_change(), Ok(()));
         assert_eq!(
             client_pin.process_command(&mut env, params, DUMMY_CHANNEL),
-            Err(Ctap2StatusCode::CTAP2_ERR_PIN_INVALID)
+            Err(Ctap2StatusCode::CTAP2_ERR_PIN_POLICY_VIOLATION)
         );
     }
 
@@ -2144,6 +2161,20 @@ mod test {
         assert_eq!(client_pin.has_no_rp_id_permission(), Ok(()));
     }
 
+    fn all_supported_pin_permissions() -> u8 {
+        let bio_mask = if cfg!(feature = "fingerprint") {
+            0xFF
+        } else {
+            !(PinPermission::BioEnrollment as u8)
+        };
+        let config_mask = if cfg!(feature = "config_command") {
+            0xFF
+        } else {
+            !(PinPermission::AuthenticatorConfiguration as u8)
+        };
+        bio_mask & config_mask
+    }
+
     #[test]
     fn test_has_token() {
         let (mut client_pin, mut params) = create_client_pin_and_parameters(
@@ -2152,13 +2183,7 @@ mod test {
         );
         let mut env = TestEnv::default();
         set_standard_pin(&mut env);
-        params.permissions = Some(0xFF);
-        #[cfg(not(feature = "config_command"))]
-        {
-            params.permissions = params
-                .permissions
-                .map(|p| p & !(PinPermission::AuthenticatorConfiguration as u8));
-        }
+        params.permissions = Some(all_supported_pin_permissions());
 
         assert!(
             client_pin
@@ -2166,6 +2191,10 @@ mod test {
                 .is_ok()
         );
         for permission in all::<PinPermission>() {
+            #[cfg(not(feature = "fingerprint"))]
+            if matches!(permission, PinPermission::BioEnrollment) {
+                continue;
+            }
             #[cfg(not(feature = "config_command"))]
             if matches!(permission, PinPermission::AuthenticatorConfiguration) {
                 continue;
@@ -2211,13 +2240,7 @@ mod test {
         );
         let mut env = TestEnv::default();
         set_standard_pin(&mut env);
-        params.permissions = Some(0xFF);
-        #[cfg(not(feature = "config_command"))]
-        {
-            params.permissions = params
-                .permissions
-                .map(|p| p & !(PinPermission::AuthenticatorConfiguration as u8));
-        }
+        params.permissions = Some(all_supported_pin_permissions());
 
         assert!(
             client_pin
@@ -2225,6 +2248,10 @@ mod test {
                 .is_ok()
         );
         for permission in all::<PinPermission>() {
+            #[cfg(not(feature = "fingerprint"))]
+            if matches!(permission, PinPermission::BioEnrollment) {
+                continue;
+            }
             #[cfg(not(feature = "config_command"))]
             if matches!(permission, PinPermission::AuthenticatorConfiguration) {
                 continue;
@@ -2278,6 +2305,65 @@ mod test {
         assert_eq!(
             pin_retries(&mut env),
             Ok(env.customization().max_pin_retries())
+        );
+    }
+
+    #[test]
+    #[cfg(not(feature = "fingerprint"))]
+    fn test_unauthorized_bio_enrollment_permission_without_fingerprint() {
+        let (mut client_pin, mut params) = create_client_pin_and_parameters(
+            PinUvAuthProtocol::V2,
+            ClientPinSubCommand::GetPinUvAuthTokenUsingPinWithPermissions,
+        );
+        let mut env = TestEnv::default();
+        set_standard_pin(&mut env);
+        params.permissions = Some(PinPermission::BioEnrollment as u8);
+        params.permissions_rp_id = None;
+        assert_eq!(
+            client_pin.process_command(&mut env, params, DUMMY_CHANNEL),
+            Err(Ctap2StatusCode::CTAP2_ERR_UNAUTHORIZED_PERMISSION)
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "fingerprint")]
+    fn test_get_uv_token_bio_enrollment_authorized() {
+        let mut env = TestEnv::default();
+        env.create_fingerprint().unwrap();
+
+        let (mut client_pin, mut uv_params) = create_client_pin_and_parameters(
+            PinUvAuthProtocol::V2,
+            ClientPinSubCommand::GetPinUvAuthTokenUsingUvWithPermissions,
+        );
+        uv_params.permissions = Some(PinPermission::BioEnrollment as u8);
+        uv_params.permissions_rp_id = None;
+        assert!(
+            client_pin
+                .process_command(&mut env, uv_params, DUMMY_CHANNEL)
+                .is_ok()
+        );
+        assert_eq!(
+            client_pin.has_permission(PinPermission::BioEnrollment),
+            Ok(())
+        );
+    }
+
+    #[test]
+    #[cfg(all(feature = "fingerprint", feature = "config_command"))]
+    fn test_get_uv_token_ignores_force_pin_change() {
+        let mut env = TestEnv::default();
+        env.create_fingerprint().unwrap();
+        set_standard_pin(&mut env);
+        env.persist().force_pin_change().unwrap();
+
+        let (mut client_pin, params) = create_client_pin_and_parameters(
+            PinUvAuthProtocol::V2,
+            ClientPinSubCommand::GetPinUvAuthTokenUsingUvWithPermissions,
+        );
+        assert!(
+            client_pin
+                .process_command(&mut env, params, DUMMY_CHANNEL)
+                .is_ok()
         );
     }
 }

@@ -1546,6 +1546,7 @@ impl<E: Env> CtapState<E> {
             let has_fingerprint = !env.fingerprint().list_enrollments()?.is_empty();
             options.push((String::from("uv"), has_fingerprint));
             options.push((String::from("bioEnroll"), has_fingerprint));
+            options.push((String::from("uvBioEnroll"), true));
         }
         if env.customization().enterprise_attestation_mode().is_some() {
             options.push((String::from("ep"), enterprise_attestation(env)?));
@@ -1785,6 +1786,7 @@ mod test {
                 "bioEnroll" => cfg!(feature = "fingerprint").then_some(false),
                 "clientPin" => false,
                 "largeBlobs" => true,
+                "uvBioEnroll" => cfg!(feature = "fingerprint").then_some(true),
                 "pinUvAuthToken" => true,
                 "setMinPINLength" => cfg!(feature = "config_command").then_some(true),
                 "makeCredUvNotRqd" => true,
